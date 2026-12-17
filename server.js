@@ -27,7 +27,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const { URL } = require('node:url');
-const { randomUUID, createHash } = require('node:crypto');
+const { randomUUID, createHash, randomBytes } = require('node:crypto');
 const zlib = require('node:zlib');
 
 const { loadEnv } = require('./lib/env');
@@ -48,6 +48,7 @@ const {
   FALLBACK_PREFIX,
 } = require('./lib/prompt');
 const { askGemini, streamGemini, hasKey, MODEL, MODELS } = require('./lib/gemini');
+const analytics = require('./lib/analytics-store');
 
 // Load .env before anything reads process.env.
 const envInfo = loadEnv(__dirname);
@@ -92,6 +93,23 @@ const CACHE_MAX_ENTRIES = num(process.env.CACHE_MAX_ENTRIES, 500);
 const ADMIN_TOKEN = (process.env.ADMIN_TOKEN || '').trim();
 const ADMIN_ALLOW_NONLOCAL = /^(1|true|yes|on)$/i.test(String(process.env.ADMIN_ALLOW_NONLOCAL || ''));
 const TRACE_MAX = num(process.env.TRACE_MAX, 100);
+// Per-widget analytics. ANALYTICS_MODE:
+//   off   (default) - instrumentation and the summary endpoint are inert; the
+//                     existing unauthenticated/demo behaviour is untouched.
+//   demo            - events are stored; a request may carry no widgetId and is
+//                     stored unattributed (keeps demo embeds working), but any
+//                     supplied widgetId/key/origin pair must be valid.
+//   live            - events are stored and widgetId is required on chat/suggest/
+//                     feedback; missing or invalid attribution is rejected.
+const ANALYTICS_MODE = String(process.env.ANALYTICS_MODE || 'off').toLowerCase();
+const ANALYTICS_ENABLED = ANALYTICS_MODE === 'demo' || ANALYTICS_MODE === 'live';
+const ANALYTICS_PATHS = analytics.defaultPaths(
+  process.env.ANALYTICS_DIR ? path.resolve(__dirname, process.env.ANALYTICS_DIR) : null
+);
+const ANALYTICS_RETENTION_DAYS = num(process.env.ANALYTICS_RETENTION_DAYS, 90);
+const ANALYTICS_HMAC_SECRET =
+  process.env.ANALYTICS_HMAC_SECRET || randomBytes(32).toString('hex');
+const WIDGET_ADMIN_TOKEN = (process.env.WIDGET_ADMIN_TOKEN || '').trim();
 // One-minute request buckets for the dashboard sparkline (last 30 minutes).
 const BUCKET_MS = 60_000;
 const BUCKET_COUNT = 30;
@@ -193,6 +211,8 @@ function routeKey(method, pathname) {
   if (pathname === '/api/chat' && method === 'POST') return 'POST /api/chat';
   if (pathname === '/api/suggest' && method === 'POST') return 'POST /api/suggest';
   if (pathname === '/api/feedback' && method === 'POST') return 'POST /api/feedback';
+  if (pathname === '/api/analytics/widgets' && method === 'POST') return 'POST /api/analytics/widgets';
+  if (pathname.startsWith('/api/analytics/widgets/') && pathname.endsWith('/summary') && method === 'GET') return 'GET /api/analytics/widgets/:id/summary';
   if (pathname === '/widget.js' && method === 'GET') return 'GET /widget.js';
   if (pathname === '/health' && method === 'GET') return 'GET /health';
   if (pathname === '/metrics' && method === 'GET') return 'GET /metrics';
@@ -305,6 +325,12 @@ function metricsSnapshot() {
     rateLimit: { requests: RATE_LIMIT, windowMs: RATE_WINDOW_MS },
     feedbackRateLimit: { requests: FEEDBACK_RATE_LIMIT, windowMs: FEEDBACK_WINDOW_MS },
     origins: { ...metrics.origins, allowedOrigins: describeAllowedOrigins(ALLOWED_ORIGINS) },
+    analytics: {
+      mode: ANALYTICS_MODE,
+      enabled: ANALYTICS_ENABLED,
+      retentionDays: ANALYTICS_RETENTION_DAYS,
+      widgets: analyticsWidgets.length,
+    },
     traceMax: TRACE_MAX,
   };
 }
@@ -639,6 +665,7 @@ async function handleChatSse(req, res, { message, safeContext, history, sessionI
   beginSse(res);
 
   const mode = hasKey() ? 'ai' : 'fallback';
+  if (mode === 'fallback') res.__analyticsFallback = true;
   writeSse(res, 'meta', {
     type: 'meta',
     sessionId: sessionId || null,
@@ -750,6 +777,7 @@ async function handleChatSse(req, res, { message, safeContext, history, sessionI
             : 'the AI service could not be reached. Check the server log and the API key.',
           status: rateLimited ? 429 : 502,
         });
+        res.__analyticsError = rateLimited ? 429 : 502;
         writeSse(res, 'done', { mode: 'error' });
       }
     } else {
@@ -764,6 +792,7 @@ async function handleChatSse(req, res, { message, safeContext, history, sessionI
         error: 'The response was interrupted before it finished. Please try again.',
         status: 502,
       });
+      res.__analyticsError = 502;
       writeSse(res, 'done', { mode: 'error' });
     }
   } finally {
@@ -777,6 +806,7 @@ async function handleChatJson(req, res, { message, safeContext, history, session
   // No key configured: answer from the page text so the demo still works.
   if (!hasKey()) {
     const reply = FALLBACK_PREFIX + fallbackAnswer(message, safeContext);
+    res.__analyticsFallback = true;
     metrics.chat.completed += 1;
     metrics.chat.fallbacks += 1;
     metrics.chat.chars += reply.length;
@@ -812,6 +842,7 @@ async function handleChatJson(req, res, { message, safeContext, history, session
   } catch (err) {
     metrics.chat.failed += 1;
     const rateLimited = err.status === 429 || /rate limited/i.test(err.message);
+    res.__analyticsError = rateLimited ? 429 : 502;
     log('error', 'chat.error', {
       sessionId: sessionId || null,
       status: rateLimited ? 429 : 502,
@@ -860,6 +891,22 @@ async function handleChat(req, res) {
   const { message, pageContext, history, sessionId } = value;
   const started = Date.now();
   const requestId = res.requestId || null;
+
+  // Attribution: in demo/live mode a widget id + embed key identifies the
+  // embed; the key itself is never stored or logged. Rejected credentials
+  // never reach the model or the event log.
+  const attribution = resolveAttribution(parsed, req, { requireWidget: true });
+  if (attribution.ok === false) {
+    sendJson(res, attribution.status, { error: attribution.error || attribution.reason });
+    return;
+  }
+  const analyticsAttribution = {
+    widgetId: attribution.widget ? attribution.widget.id : null,
+    sessionHash: sessionHashFor(sessionId),
+    pageHash: pageHashFor(pageContext.url),
+  };
+  trackEvent(res, { eventType: 'chat', attribution: analyticsAttribution, started, route: '/api/chat' });
+
   metrics.chat.requests += 1;
   if (sessionId) metrics.sessions.add(sessionId);
   recordPage(pageContext.url);
@@ -983,9 +1030,23 @@ async function handleSuggest(req, res) {
     return;
   }
 
+  const attribution = resolveAttribution(parsed, req, { requireWidget: true });
+  if (attribution.ok === false) {
+    sendJson(res, attribution.status, { error: attribution.error || attribution.reason });
+    return;
+  }
+  const started = Date.now();
+  const analyticsAttribution = {
+    widgetId: attribution.widget ? attribution.widget.id : null,
+    sessionHash: null,
+    pageHash: null,
+  };
+  trackEvent(res, { eventType: 'suggest', attribution: analyticsAttribution, started, route: '/api/suggest' });
+
   const { pageContext: rawContext } = value;
   const redacted = redactPageContext(rawContext);
   const pageContext = redacted.pageContext;
+  analyticsAttribution.pageHash = pageHashFor(rawContext.url);
   // Earlier user questions, so generated chips never repeat what was asked.
   const asked = (value.history || [])
     .filter((m) => m && m.role === 'user' && typeof m.content === 'string')
@@ -1005,17 +1066,18 @@ async function handleSuggest(req, res) {
 
   // Nothing readable on the page: generic prompts beat a hallucinated guess.
   if (!pageContext.mainContent || pageContext.mainContent.length < 200) {
+    res.__analyticsFallback = true;
     sendJson(res, 200, { suggestions: heuristic.length ? heuristic : DEFAULT_SUGGESTIONS, mode: 'default' });
     return;
   }
 
   if (!hasKey()) {
+    res.__analyticsFallback = true;
     sendJson(res, 200, { suggestions: heuristic.length ? heuristic : DEFAULT_SUGGESTIONS, mode: 'default' });
     return;
   }
 
   var usedModel = null;
-  const started = Date.now();
   try {
     const systemPrompt = buildSuggestPrompt(pageContext, { asked });
     const raw = await askGemini({
@@ -1035,6 +1097,7 @@ async function handleSuggest(req, res) {
         mode: 'default', reason: heuristic.length ? 'deduped-to-empty' : 'unparseable', model: usedModel,
         latencyMs: Date.now() - started,
       });
+      res.__analyticsFallback = true;
       sendJson(res, 200, { suggestions: heuristic.length ? heuristic : DEFAULT_SUGGESTIONS, mode: 'default' });
       return;
     }
@@ -1049,6 +1112,7 @@ async function handleSuggest(req, res) {
     });
     sendJson(res, 200, { suggestions: filled, mode: 'ai' });
   } catch (err) {
+    res.__analyticsFallback = true;
     log('warn', 'suggest.fallback', {
       error: err.message,
       status: err.status || null,
@@ -1099,6 +1163,24 @@ async function handleFeedback(req, res) {
     return;
   }
 
+  const started = Date.now();
+  const attribution = resolveAttribution(parsed, req, { requireWidget: true });
+  if (attribution.ok === false) {
+    sendJson(res, attribution.status, { error: attribution.error || attribution.reason });
+    return;
+  }
+  trackEvent(res, {
+    eventType: 'feedback',
+    attribution: {
+      widgetId: attribution.widget ? attribution.widget.id : null,
+      sessionHash: null,
+      pageHash: pageHashFor(value.pageUrl),
+    },
+    started,
+    route: '/api/feedback',
+    feedbackRating: value.rating,
+  });
+
   metrics.feedback.received += 1;
   metrics.feedback.byRating[value.rating] = (metrics.feedback.byRating[value.rating] || 0) + 1;
   recordEval(value);
@@ -1138,8 +1220,220 @@ async function handleFeedback(req, res) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Admin dashboard (local-only by default)                             */
+/* Per-widget analytics: attribution, event recording, summaries       */
+/*                                                                     */
+/* The widget identifies itself with an id + embed key (body fields or  */
+/* X-Widget-Id / X-Embed-Key headers). Only the key hash is ever        */
+/* compared or stored; events carry no message text, no client IP and   */
+/* no secrets. In "off" mode every function here is a no-op, which is   */
+/* why the default deployment behaves exactly as before.                */
 /* ------------------------------------------------------------------ */
+
+let analyticsWidgets = [];
+
+function loadAnalyticsWidgets() {
+  if (!ANALYTICS_ENABLED) return;
+  analyticsWidgets = analytics.readJsonl(ANALYTICS_PATHS.widgetsFile);
+  // Retention is enforced at startup and by a slow timer; a prune failure is
+  // logged but never takes the API down.
+  analytics.pruneEvents(ANALYTICS_PATHS.eventsFile, ANALYTICS_RETENTION_DAYS).catch(() => {});
+}
+
+function readAttribution(body, req) {
+  const fromBody = body && typeof body === 'object' ? body : {};
+  const widgetId = fromBody.widgetId || req.headers['x-widget-id'] || '';
+  const embedKey = fromBody.embedKey || req.headers['x-embed-key'] || '';
+  return {
+    widgetId: typeof widgetId === 'string' ? widgetId.trim().slice(0, 100) : '',
+    embedKey: typeof embedKey === 'string' ? embedKey.trim() : '',
+  };
+}
+
+/**
+ * Resolve the widget a request belongs to.
+ * @returns {{ok: boolean, status: number, error?: string, widget?: object}}
+ */
+function resolveAttribution(body, req, { requireWidget } = {}) {
+  if (!ANALYTICS_ENABLED) return { ok: true, unattributed: true };
+  const { widgetId, embedKey } = readAttribution(body, req);
+  if (!widgetId) {
+    if (ANALYTICS_MODE === 'live' && requireWidget) {
+      return { ok: false, status: 401, error: 'widgetId is required in live mode' };
+    }
+    return { ok: true, unattributed: true };
+  }
+  const result = analytics.verifyWidget(analyticsWidgets, {
+    widgetId,
+    embedKey,
+    origin: req.headers.origin,
+  });
+  if (!result.ok) return result;
+  return { ok: true, widget: result.widget, unattributed: false };
+}
+
+function sessionHashFor(sessionId) {
+  if (!sessionId) return null;
+  return analytics.hmacHex(sessionId, ANALYTICS_HMAC_SECRET).slice(0, 32);
+}
+
+function pageHashFor(url) {
+  if (!url) return null;
+  return analytics.sha256Hex(url).slice(0, 32);
+}
+
+/**
+ * Record one event when the response completes. SSE replies keep HTTP 200 even
+ * when an error event is streamed, so handlers can set res.__analyticsError to
+ * reflect the real outcome; the fallback flag marks no-key/heuristic replies.
+ */
+function trackEvent(res, { eventType, attribution, started, route, feedbackRating = null }) {
+  if (!ANALYTICS_ENABLED || res.__analyticsTracked) return;
+  res.__analyticsTracked = true;
+  res.once('finish', () => {
+    const status = res.__analyticsError || res.statusCode;
+    analytics
+      .recordEvent(
+        {
+          widgetId: attribution && attribution.widgetId ? attribution.widgetId : null,
+          eventType,
+          route,
+          status,
+          durationMs: Math.max(0, Date.now() - started),
+          feedbackRating: eventType === 'feedback' ? feedbackRating : null,
+          fallback: Boolean(res.__analyticsFallback),
+          sessionHash: attribution && attribution.sessionHash,
+          pageHash: attribution && attribution.pageHash,
+        },
+        { file: ANALYTICS_PATHS.eventsFile }
+      )
+      .then((result) => {
+        if (result.error) log('warn', 'analytics.store_failed', { eventType, route, error: result.error });
+      })
+      .catch(() => {});
+  });
+}
+
+/** True when the request carries a widget credential that failed validation. */
+function attributionError(attribution) {
+  return attribution && attribution.ok === false ? attribution : null;
+}
+
+/** Summary access: platform token or the widget's own owner token. */
+function summaryAccess(widget, req, url) {
+  const providedAdmin = req.headers['x-admin-token'] || (url && url.searchParams.get('token')) || '';
+  const providedOwner = req.headers['x-owner-token'] || '';
+  if (WIDGET_ADMIN_TOKEN && admin.safeEqual(providedAdmin, WIDGET_ADMIN_TOKEN)) {
+    return { ok: true, status: 200, reason: 'admin-token' };
+  }
+  if (widget && widget.ownerTokenHash && providedOwner) {
+    if (admin.safeEqual(analytics.sha256Hex(providedOwner), widget.ownerTokenHash)) {
+      return { ok: true, status: 200, reason: 'owner-token' };
+    }
+  }
+  if (!providedAdmin && !providedOwner) {
+    return { ok: false, status: 401, reason: 'authentication required' };
+  }
+  return { ok: false, status: 403, reason: 'not authorized for this widget' };
+}
+
+function parseRange(url) {
+  const from = url.searchParams.get('from');
+  const to = url.searchParams.get('to') || new Date().toISOString();
+  const fromMs = from ? Date.parse(from) : Date.now() - 7 * 86_400_000;
+  const toMs = Date.parse(to);
+  if (Number.isNaN(toMs)) return { error: '"to" must be an ISO-8601 date' };
+  if (from && Number.isNaN(fromMs)) return { error: '"from" must be an ISO-8601 date' };
+  if (fromMs > toMs) return { error: '"from" must be before "to"' };
+  return { from: from || new Date(fromMs).toISOString(), to: new Date(toMs).toISOString() };
+}
+
+async function handleWidgetSummary(req, res, url, widgetId) {
+  if (!ANALYTICS_ENABLED) {
+    sendJson(res, 404, { error: 'analytics is not enabled on this server' });
+    return;
+  }
+  if (!analytics.isValidWidgetId(widgetId)) {
+    sendJson(res, 404, { error: 'unknown widget' });
+    return;
+  }
+  const widget = analyticsWidgets.find((w) => w.id === widgetId);
+  if (!widget) {
+    sendJson(res, 404, { error: 'unknown widget' });
+    return;
+  }
+  const access = summaryAccess(widget, req, url);
+  if (!access.ok) {
+    log('warn', 'analytics.summary_denied', { widgetId, ip: clientIp(req), reason: access.reason });
+    sendJson(res, access.status, { error: 'not authorized for this widget' });
+    return;
+  }
+  const range = parseRange(url);
+  if (range.error) {
+    sendJson(res, 400, { error: range.error });
+    return;
+  }
+  const events = analytics.readJsonl(ANALYTICS_PATHS.eventsFile);
+  const summary = analytics.computeSummary(events, widgetId, { from: range.from, to: range.to });
+  summary.retention = {
+    retentionDays: ANALYTICS_RETENTION_DAYS,
+    mode: ANALYTICS_MODE,
+    note: 'events are append-only JSONL; message text, client IPs and secrets are never stored',
+  };
+  sendJson(res, 200, summary);
+}
+
+async function handleCreateWidget(req, res, url) {
+  if (!ANALYTICS_ENABLED) {
+    sendJson(res, 404, { error: 'analytics is not enabled on this server' });
+    return;
+  }
+// Registration is an admin operation: no self-service widget creation.
+  // Accepts either admin token (or, when ALLOW_NONLOCAL, a local caller).
+  const provided = admin.providedToken(req, url);
+  const tokenOk =
+    (WIDGET_ADMIN_TOKEN && admin.safeEqual(provided, WIDGET_ADMIN_TOKEN)) ||
+    (ADMIN_TOKEN && admin.safeEqual(provided, ADMIN_TOKEN));
+if (!tokenOk && !(ADMIN_ALLOW_NONLOCAL && admin.isLocalIp(clientIp(req)))) {
+    sendJson(res, 403, { error: 'admin access required to register a widget' });
+    return;
+  }
+  let parsed;
+  try {
+    const raw = await readBody(req, BODY_LIMIT);
+    parsed = raw.trim() ? JSON.parse(raw) : {};
+  } catch (err) {
+    sendJson(res, err.status === 413 ? 413 : 400, { error: 'invalid JSON body' });
+    return;
+  }
+  const created = analytics.createWidget(parsed, { now: new Date() });
+  if (created.error) {
+    sendJson(res, 400, { error: created.error });
+    return;
+  }
+  analyticsWidgets.push(created.widget);
+  analytics.appendJsonl(ANALYTICS_PATHS.widgetsFile, created.widget).catch((err) => {
+    log('error', 'analytics.widget_persist_failed', { widgetId: created.widget.id, error: err.message });
+  });
+  log('info', 'analytics.widget_created', { widgetId: created.widget.id, owner: created.widget.owner.id });
+  // Keys are shown once; the embed key can only be verified, not recovered.
+  sendJson(res, 201, {
+    widget: sanitizeWidget(created.widget),
+    embedKey: created.embedKey,
+    ownerToken: created.ownerToken,
+  });
+}
+
+function sanitizeWidget(widget) {
+  return {
+    id: widget.id,
+    name: widget.name,
+    allowedOrigins: widget.allowedOrigins,
+    owner: widget.owner,
+    status: widget.status,
+    createdAt: widget.createdAt,
+    updatedAt: widget.updatedAt,
+  };
+}
 
 function adminAccess(req, url) {
   return admin.authorize({
@@ -1204,6 +1498,12 @@ function handleHealth(res) {
       localOnly: !ADMIN_ALLOW_NONLOCAL && !ADMIN_TOKEN,
       tokenConfigured: Boolean(ADMIN_TOKEN),
       allowNonLocal: ADMIN_ALLOW_NONLOCAL,
+    },
+    analytics: {
+      mode: ANALYTICS_MODE,
+      enabled: ANALYTICS_ENABLED,
+      retentionDays: ANALYTICS_RETENTION_DAYS,
+      widgets: analyticsWidgets.length,
     },
   });
 }
@@ -1363,6 +1663,17 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  const summaryMatch = req.method === 'GET' && /^\/api\/analytics\/widgets\/([^/]+)\/summary$/.exec(pathname);
+  if (summaryMatch) {
+    handleWidgetSummary(req, res, url, decodeURIComponent(summaryMatch[1]));
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/analytics/widgets') {
+    handleCreateWidget(req, res, url);
+    return;
+  }
+
   if (req.method === 'GET' && pathname === '/widget.js') {
     serveWidget(req, res);
     return;
@@ -1416,6 +1727,13 @@ const server = http.createServer((req, res) => {
 
 // Load the response cache before serving, then start listening.
 loadCache();
+if (ANALYTICS_ENABLED) {
+  loadAnalyticsWidgets();
+  // Retention: prune on startup (done above) and hourly, never blocking requests.
+  setInterval(() => {
+    analytics.pruneEvents(ANALYTICS_PATHS.eventsFile, ANALYTICS_RETENTION_DAYS).catch(() => {});
+  }, 60 * 60 * 1000).unref();
+}
 
 // Only start listening once every route is registered above.
 server.listen(PORT, HOST, () => {

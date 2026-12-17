@@ -1,0 +1,136 @@
+# Analytics foundation (per-widget attribution)
+
+This document describes the analytics layer added on `analytics-foundation`: chat,
+suggest and feedback events are attributed to a widget and summarised per widget,
+without ever storing raw chat content.
+
+## Configuration
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `ANALYTICS_MODE` | `off` | `off` (instrumentation inert, existing behaviour untouched), `demo` (events stored; widget attribution optional, requests without a widget are stored unattributed), `live` (events stored; `widgetId` is required on `/api/chat`, `/api/suggest`, `/api/feedback` and invalid attribution is rejected) |
+| `ANALYTICS_DIR` | `./data` | Directory holding `widgets.jsonl` and `analytics-events.jsonl` |
+| `ANALYTICS_RETENTION_DAYS` | `90` | Events older than this are pruned at startup and hourly |
+| `ANALYTICS_HMAC_SECRET` | random per process | Secret used to HMAC session ids into `sessionHash`. Set it persistently if you need hashes to survive restarts |
+| `WIDGET_ADMIN_TOKEN` | unset | Dedicated token for `POST /api/analytics/widgets`. Falls back to `ADMIN_TOKEN` |
+| `ADMIN_TOKEN` / `ADMIN_ALLOW_NONLOCAL` | existing | Platform admin token / local-only access for admin and summary endpoints |
+
+In `off` mode (the default) the service behaves exactly as before: no analytics
+rows are written, `GET /api/analytics/widgets/:id/summary` returns 404, and widget
+registration returns 404.
+
+## Widget registry (`data/widgets.jsonl`)
+
+One row per embed:
+
+| Field | Notes |
+| --- | --- |
+| `id` | Stable widget id, `w_` + 24 hex chars |
+| `name` | Human label (max 120 chars) |
+| `embedKeyHash` | SHA-256 of the embed key. The key itself is never stored |
+| `ownerTokenHash` | SHA-256 of the per-widget owner token (used for summary access) |
+| `allowedOrigins` | Normalized lowercase origins (`scheme://host`) that may embed the widget |
+| `owner` | `{ id, type: 'user' \| 'account' }` |
+| `status` | `active` \| `suspended` \| `revoked`; only `active` accepts traffic |
+| `createdAt`, `updatedAt` | ISO-8601 |
+
+`POST /api/analytics/widgets` (admin token required) registers a widget and
+returns `embedKey` and `ownerToken` **once**; store them in your secret manager.
+There is no endpoint to read them back.
+
+## Event log (`data/analytics-events.jsonl`)
+
+One row per request. Fields (and nothing else):
+
+| Field | Description |
+| --- | --- |
+| `id` | Event id (UUID) |
+| `widgetId` | Attributed widget, or `null` when unattributed (demo mode only) |
+| `eventType` | `chat` \| `suggest` \| `feedback` |
+| `route` | `/api/chat` \| `/api/suggest` \| `/api/feedback` |
+| `status` | HTTP status (or the effective status when an SSE error was streamed) |
+| `durationMs` | Server processing time in ms |
+| `createdAt` | ISO-8601 timestamp |
+| `feedbackRating` | `up` / `down` for feedback events, else `null` |
+| `fallback` | `true` when the reply came from heuristics/fallback rather than the model |
+| `sessionHash` | HMAC-SHA256 (truncated) of the client session id, or `null` |
+| `pageHash` | SHA-256 (truncated) of the page url, or `null` |
+
+**Not stored, by construction:** message text, any page content, client IP
+(addresses are never read into the log), embed keys, owner tokens, API keys, or
+free-text feedback comments (those live in the existing feedback log). The event
+builder whitelists its fields, so extra input cannot be persisted.
+
+`sessionHash` and `pageHash` are one-way digests: they let you count distinct
+conversations and active pages without retaining identifiers. `pageHash` means
+you cannot recover which page a row came from, only how often each distinct page
+was seen.
+
+## Summary endpoint
+
+```
+GET /api/analytics/widgets/{widgetId}/summary?from=<iso>&to=<iso>
+```
+
+Authentication: either the platform admin token (`x-admin-token` or `?token=`)
+or the widget's owner token (`x-owner-token`). Unauthenticated requests get 401;
+credentials that do not match this widget get 403; unknown widget ids get 404.
+`from`/`to` are ISO-8601; defaults are the last 7 days, `to` defaults to now,
+and `from` after `to` returns 400.
+
+Response:
+
+```json
+{
+  "widgetId": "w_...",
+  "range": { "from": "...", "to": "...", "windowMs": 0 },
+  "totals": { "events": 0, "conversations": 0, "messages": 0, "suggests": 0, "feedbacks": 0 },
+  "timing": { "samples": 0, "avgMs": 0, "maxMs": 0 },
+  "errors": { "server": 0, "client": 0 },
+  "fallbacks": 0,
+  "feedback": { "up": 0, "down": 0, "total": 0, "helpfulRate": 0 },
+  "pages": [ { "hash": "32-hex", "count": 0, "lastSeen": "..." } ],
+  "retention": { "retentionDays": 90, "mode": "live", "note": "..." }
+}
+```
+
+`messages` counts chat events (one per user message), `conversations` counts
+distinct non-null `sessionHash` values among chat events, and `timing` is
+computed over chat events only. `pages` is capped at the 10 most-viewed hashed
+pages. This is per-widget and scoped: it never returns another widget's data.
+
+## Platform admin stays separate
+
+`/admin/analytics` and `/metrics` remain platform-level, local-only (or
+`ADMIN_TOKEN`-gated) dashboards over process metrics. They do not read the
+per-widget stores and cannot expose customer data without the same admin gate.
+The per-widget summary is a separate, ownership-checked endpoint.
+
+## Privacy and retention
+
+- No raw message or page content is written to the analytics log, at any point
+  (request validation redacts page context before it reaches the model, and the
+  event builder never accepts text fields).
+- No client IPs, embed keys, owner tokens or secrets are stored.
+- Events are retained for `ANALYTICS_RETENTION_DAYS` (default 90) and pruned
+  automatically; the summary also honours explicit `from`/`to` windows.
+- Session ids and page urls exist only as digests. Set `ANALYTICS_HMAC_SECRET`
+  persistently if hashes must be stable across restarts; otherwise they rotate
+  with the process (counts still work within a process lifetime).
+- In `off` mode nothing is stored and the summary endpoint is disabled, which
+  is also the safest default for deployments that do not want analytics.
+
+## Embedding with attribution
+
+Serve the widget with the id and key from your config:
+
+```html
+<script src="https://widget.example.com/widget.js"
+        data-widget-id="w_..."
+        data-embed-key="..."></script>
+```
+
+The widget sends `widgetId`/`embedKey` on chat, suggest and feedback calls. In
+`live` mode the server rejects requests without valid attribution; in `demo`
+mode attribution is optional. Keep the embed key server-side where possible and
+rotate it by re-registering the widget (old keys stop matching).

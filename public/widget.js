@@ -96,6 +96,12 @@
       if (single && list.indexOf(single) === -1) list.unshift(single);
       return list.length ? list : undefined;
     })(),
+    // Optional per-embed attribution for analytics: set data-widget-id and
+    // data-embed-key on the script tag (the key is a secret, so keep it out of
+    // page HTML where possible and serve it from your own config). When absent,
+    // requests are unattributed exactly as before.
+    widgetId: scriptOption('widget-id', ''),
+    embedKey: scriptOption('embed-key', ''),
     // Set data-prompts="A,B,C" to hardcode starter questions instead of
     // generating them. Generation costs one request per page, so a host that
     // wants zero AI calls on open can supply its own.
@@ -2842,13 +2848,16 @@
     if (!CONFIG.suggestOnOpen) return;
 
     try {
-      var res = await fetch(CONFIG.apiBase + CONFIG.suggestEndpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         // history lets the server drop chips the visitor already asked, and
         // keeps the payload inside validateChatPayload's expectations.
-        body: JSON.stringify({ sessionId: sessionId, pageContext: ctx, history: messages.slice(-CONFIG.maxHistory) })
-      });
+        var body = { sessionId: sessionId, pageContext: ctx, history: messages.slice(-CONFIG.maxHistory) };
+        if (CONFIG.widgetId) body.widgetId = CONFIG.widgetId;
+        if (CONFIG.embedKey) body.embedKey = CONFIG.embedKey;
+        var res = await fetch(CONFIG.apiBase + CONFIG.suggestEndpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        });
       if (!res.ok) return;
       var data = await res.json().catch(function () { return {}; });
       // If the user has already started talking, don't drop chips on them.
@@ -3022,6 +3031,10 @@
     // reply being rated. Optional, so an older backend ignores it.
     if (lastReplyMode) payload.mode = lastReplyMode;
     if (lastReplyModel) payload.model = lastReplyModel;
+    // Attribution: pair with the chat/suggest calls so feedback counts against
+    // the same embed. Omitted entirely when the host did not configure them.
+    if (CONFIG.widgetId) payload.widgetId = CONFIG.widgetId;
+    if (CONFIG.embedKey) payload.embedKey = CONFIG.embedKey;
     try {
       fetch(CONFIG.apiBase + CONFIG.feedbackEndpoint, {
         method: 'POST',
@@ -3811,6 +3824,8 @@
       history: messages.slice(0, -1).slice(-CONFIG.maxHistory),
       pageContext: ctx
     };
+    if (CONFIG.widgetId) payload.widgetId = CONFIG.widgetId;
+    if (CONFIG.embedKey) payload.embedKey = CONFIG.embedKey;
     void lastFingerprint;
 
     try {
