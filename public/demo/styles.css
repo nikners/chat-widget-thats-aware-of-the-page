@@ -1,0 +1,147 @@
+/* Demo page 1: e-commerce product page. */
+:root {
+  --ink: #16181d;
+  --muted: #5c6270;
+  --line: #e3e6ec;
+  --accent: #4338ca;
+  --bg: #ffffff;
+  --soft: #f6f7fa;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--ink);
+  background: var(--bg);
+  line-height: 1.6;
+}
+
+header.site {
+  border-bottom: 1px solid var(--line);
+  padding: 1rem 2rem;
+  display: flex;
+  align-items: center;
+  gap: 1.5rem;
+  position: sticky;
+  top: 0;
+  background: var(--bg);
+}
+
+header.site .brand { font-weight: 700; font-size: 1.15rem; letter-spacing: -0.01em; }
+header.site nav { display: flex; gap: 1.25rem; margin-left: auto; }
+header.site nav a { color: var(--muted); text-decoration: none; font-size: 0.9rem; }
+header.site nav a:hover { color: var(--accent); }
+
+main { max-width: 1080px; margin: 0 auto; padding: 2rem; }
+
+.crumbs { font-size: 0.85rem; color: var(--muted); margin-bottom: 1.5rem; }
+
+.product { display: grid; grid-template-columns: 1.1fr 1fr; gap: 3rem; align-items: start; }
+
+.gallery {
+  background: var(--soft);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  aspect-ratio: 4 / 3;
+  display: grid;
+  place-items: center;
+}
+.gallery span { font-size: 4rem; }
+
+h1 { font-size: 1.9rem; margin: 0 0 0.5rem; letter-spacing: -0.02em; }
+
+.rating { color: #b45309; font-size: 0.9rem; margin-bottom: 1rem; }
+.rating .count { color: var(--muted); }
+
+.price { font-size: 2rem; font-weight: 700; margin: 0 0 0.25rem; }
+.price .was { font-size: 1rem; color: var(--muted); text-decoration: line-through; margin-left: 0.5rem; font-weight: 400; }
+.tax-note { font-size: 0.8rem; color: var(--muted); margin: 0 0 1.5rem; }
+
+.stock { display: inline-block; background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; border-radius: 6px; padding: 0.2rem 0.6rem; font-size: 0.8rem; font-weight: 600; margin-bottom: 1.5rem; }
+
+.cta {
+  display: inline-block;
+  background: var(--accent);
+  color: #fff;
+  border: none;
+  border-radius: 8px;
+  padding: 0.8rem 1.6rem;
+  font-size: 1rem;
+  font-weight: 600;
+  cursor: pointer;
+  width: 100%;
+  margin-bottom: 0.75rem;
+}
+.cta.ghost { background: transparent; color: var(--accent); border: 1px solid var(--accent); }
+
+h2 { font-size: 1.2rem; margin: 2.5rem 0 0.75rem; }
+
+.specs { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
+.specs th, .specs td { text-align: left; padding: 0.6rem 0.5rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+.specs th { width: 34%; color: var(--muted); font-weight: 500; }
+.specs td { font-weight: 500; }
+
+.feature-list { padding-left: 1.2rem; }
+.feature-list li { margin-bottom: 0.4rem; }
+
+.review {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 1rem 1.25rem;
+  margin-bottom: 1rem;
+}
+.review header { display: flex; gap: 0.75rem; align-items: baseline; margin-bottom: 0.35rem; }
+.review .who { font-weight: 600; font-size: 0.9rem; }
+.review .stars { color: #b45309; font-size: 0.85rem; }
+.review time { color: var(--muted); font-size: 0.8rem; margin-left: auto; }
+.review p { margin: 0; color: #2c3038; }
+
+.faq { max-width: 720px; }
+.faq dt { font-weight: 600; margin-top: 1rem; }
+.faq dd { margin: 0.25rem 0 0; color: var(--muted); }
+
+/* Sign-in form: contains sensitive values the extractor must never read. */
+.signin {
+  max-width: 420px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 1.25rem;
+  background: var(--soft);
+}
+.signin label { display: block; font-size: 0.85rem; color: var(--muted); margin-bottom: 0.25rem; }
+.signin input {
+  width: 100%;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font: inherit;
+  font-size: 0.92rem;
+  margin-bottom: 0.9rem;
+  background: #fff;
+}
+.signin button {
+  background: var(--ink);
+  color: #fff;
+  border: none;
+  border-radius: 6px;
+  padding: 0.55rem 1.1rem;
+  font: inherit;
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+
+footer.site {
+  margin-top: 3rem;
+  border-top: 1px solid var(--line);
+  padding: 2rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+  text-align: center;
+}
+
+@media (max-width: 820px) {
+  .product { grid-template-columns: 1fr; gap: 1.5rem; }
+  main { padding: 1.25rem; }
+}

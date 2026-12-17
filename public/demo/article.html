@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Server-Driven UI: When the Server Owns the Interface | Signal &amp; Thread</title>
+  <meta name="description" content="A practical look at server-driven UI: what it is, what it costs, and where it beats client-side rendering.">
+  <meta name="keywords" content="server-driven ui, web architecture, rendering, htmx, performance">
+
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="Server-Driven UI: When the Server Owns the Interface">
+  <meta property="og:description" content="What server-driven UI is, what it costs, and where it beats client-side rendering.">
+  <meta property="og:site_name" content="Signal &amp; Thread">
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "Server-Driven UI: When the Server Owns the Interface",
+    "description": "A practical look at server-driven UI, its costs, and where it beats client-side rendering.",
+    "datePublished": "2026-08-18",
+    "author": { "@type": "Person", "name": "Ren Okafor" }
+  }
+  </script>
+
+  <link rel="stylesheet" href="styles.css">
+  <style>
+    /* Article-specific styles. Deliberately named loosely (h2, p, ul) to show
+       the widget's Shadow DOM is unaffected by host page CSS. */
+    body { background: #fbfbfd; }
+    article { max-width: 720px; margin: 0 auto; padding: 2.5rem 2rem 4rem; background: #fff; border: 1px solid #e6e8ee; border-radius: 12px; }
+    .byline { display: flex; gap: 0.75rem; align-items: center; color: #5c6270; font-size: 0.85rem; margin-bottom: 1.5rem; }
+    .byline .avatar { width: 32px; height: 32px; border-radius: 50%; background: #4338ca; color: #fff; display: grid; place-items: center; font-weight: 600; }
+    article h1 { font-size: 2.1rem; line-height: 1.2; margin: 0 0 1rem; }
+    article h2 { font-size: 1.3rem; margin: 2.25rem 0 0.6rem; padding-top: 1.25rem; border-top: 1px solid #eef0f4; }
+    article p, article li { color: #2c3038; }
+    article ul, article ol { padding-left: 1.35rem; }
+    article li { margin-bottom: 0.5rem; }
+    pre { background: #16181d; color: #e6edf3; padding: 1rem; border-radius: 8px; overflow-x: auto; font-size: 0.85rem; line-height: 1.55; }
+    code { font-family: ui-monospace, Menlo, Consolas, monospace; }
+    p code, li code { background: #eef0f4; padding: 0.1rem 0.35rem; border-radius: 4px; font-size: 0.88em; }
+    .callout { background: #eef2ff; border-left: 3px solid #4338ca; padding: 0.9rem 1.1rem; border-radius: 0 8px 8px 0; margin: 1.5rem 0; }
+    .callout p { margin: 0; }
+    blockquote { margin: 1.5rem 0; padding-left: 1.1rem; border-left: 3px solid #d5d9e2; color: #5c6270; font-style: italic; }
+    .tags { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-top: 2.5rem; padding-top: 1.5rem; border-top: 1px solid #eef0f4; }
+    .tags span { background: #eef0f4; color: #3f4552; padding: 0.25rem 0.7rem; border-radius: 99px; font-size: 0.8rem; }
+    .toc { background: #f6f7fa; border: 1px solid #e6e8ee; border-radius: 10px; padding: 1rem 1.25rem; margin: 2rem 0; }
+    .toc h2 { margin: 0 0 0.5rem; font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; color: #5c6270; border: 0; padding: 0; }
+    .toc ol { margin: 0; padding-left: 1.2rem; font-size: 0.9rem; }
+    /* Article figures. Additive only; no existing rule is modified. */
+    article figure { margin: 1.75rem 0; }
+    article figure img { display: block; width: 100%; border-radius: 8px; border: 1px solid #e6e8ee; }
+    article figcaption { font-size: 0.82rem; color: #5c6270; margin-top: 0.5rem; font-style: italic; }
+  </style>
+</head>
+<body>
+
+<header class="site">
+  <div class="brand">Signal &amp; Thread</div>
+  <nav>
+    <a href="#">Architecture</a>
+    <a href="#">Performance</a>
+    <a href="#">Tools</a>
+    <a href="#">About</a>
+  </nav>
+</header>
+
+<main>
+  <article>
+    <h1>Server-Driven UI: When the Server Owns the Interface</h1>
+
+    <div class="byline">
+      <span class="avatar">RO</span>
+      <span>Ren Okafor</span>
+      <time datetime="2026-08-18">18 August 2026</time>
+      <span>· 11 minute read</span>
+    </div>
+
+    <div class="toc">
+      <h2>In this article</h2>
+      <ol>
+        <li><a href="#problem">The problem server-driven UI solves</a></li>
+        <li><a href="#mechanics">How the mechanics work</a></li>
+        <li><a href="#benefits">Where it genuinely wins</a></li>
+        <li><a href="#costs">What it costs you</a></li>
+        <li><a href="#verdict">A practical verdict</a></li>
+      </ol>
+    </div>
+
+    <p>For most of the last decade, the default architecture for a web interface has been client-side rendering. Ship a JavaScript framework, hydrate it in the browser, fetch data from an API, and assemble the view on the client. It is a reasonable default, and for a large class of applications it remains the right one.</p>
+
+    <p>Server-driven UI proposes the opposite arrangement: the server owns the interface, and the browser's job is to display HTML and forward user intent. Instead of shipping a component tree and a client-side state machine, you ship views and small instructions about which parts of the page to swap.</p>
+
+    <figure>
+      <img src="https://images.unsplash.com/photo-1550745165-9bc0b252726f?w=640&amp;q=80"
+           alt="Vintage computer, joystick and cassette decks glowing under neon light">
+      <figcaption>Server-driven UI is not new: early terminals and home computers likewise let a central machine own the interface.</figcaption>
+    </figure>
+
+    <h2 id="problem">The problem server-driven UI solves</h2>
+
+    <p>The centre of gravity in a client-rendered application sits in the browser. The server exposes a JSON API; the browser holds application state, computes what to render, and reconciles the result. This works, but it front-loads a cost that has nothing to do with the value delivered: before a user sees a single word of content, they download a framework, a router, a state library, and a build of your own components.</p>
+
+    <p>For an application that is largely forms, tables, and detail pages, that cost buys very little. A server-driven approach sends the finished HTML and lets the browser do what it already does well: display text and follow links.</p>
+
+    <div class="callout">
+      <p><strong>The core trade:</strong> server-driven UI moves complexity from the browser to the server. It does not remove complexity, and pretending otherwise is how these projects get adopted badly.</p>
+    </div>
+
+    <h2 id="mechanics">How the mechanics work</h2>
+
+    <p>The mechanism is deliberately small. The server returns an HTML fragment, usually accompanied by a header naming the elements it is replacing. A small client-side library intercepts user interactions, sends the request, and swaps the named elements in place. It is roughly the whole idea.</p>
+
+<pre><code>app.get("/products/:id", async (req, res) =&gt; {
+  const product = await db.find(req.params.id);
+  res.send(render({
+    layout: "/layouts/main",
+    title: product.name,
+    product
+  }));
+});</code></pre>
+
+    <figure>
+      <img src="https://images.unsplash.com/photo-1516321318423-f06f85e504b3?w=640&amp;q=80"
+           alt="Hands pointing at and typing on a laptop screen at a desk">
+      <figcaption>The browser's reduced job in this model: display what the server sent and forward the user's intent.</figcaption>
+    </figure>
+
+    <p>Two responses follow from this. A normal navigation returns a full page. A request marked as a fragment returns only the changed region, which the client splices in without a reload.</p>
+
+    <p>The critical operational detail is how the server decides what changed. The convention that has become standard is to echo a selector in a response header:</p>
+
+<pre><code>HX-Trigger: {"showMessage": "Saved"}</code></pre>
+
+    <p>and, for swapping regions, to carry the target element's identifier in the request and honour it in the response. The client never decides what the new markup should be. It only says which part of the document it intends to replace.</p>
+
+    <blockquote>If the client is deciding what the HTML should be, you have not moved the interface to the server. You have moved it as far as the last hop and then rebuilt the rest of the client by hand.</blockquote>
+
+    <h2 id="benefits">Where it genuinely wins</h2>
+
+    <p>The advantages are real and worth stating plainly, because the reaction against this approach is often as unthinking as its adoption.</p>
+
+    <ul>
+      <li><strong>Dramatically less JavaScript.</strong> There is no framework to ship, so time to interactive on a mid-range phone improves substantially.</li>
+      <li><strong>State lives in one place.</strong> Session and application state stay on the server, so a user can resume on another device and there is no client-side cache to invalidate.</li>
+      <li><strong>The server is a real boundary.</strong> Authorisation, validation, and rate limiting are enforced where the data lives, not in code a user can bypass.</li>
+      <li><strong>No hydration mismatch.</strong> The server sends the markup that is already on screen, so there is no flash of unstyled or incorrect content.</li>
+      <li><strong>Progressive enhancement is nearly free.</strong> With forms and links doing the work, the application mostly works before, and without, the client-side library.</li>
+    </ul>
+
+    <h2 id="costs">What it costs you</h2>
+
+    <p>None of the above is free, and the costs are where most implementations go wrong.</p>
+
+    <ol>
+      <li><strong>Latency compounds.</strong> Every interaction is a full round trip. Without careful design, the interface feels sluggish in a way a client-rendered one does not, because the optimistic update is gone.</li>
+      <li><strong>You write a templating system.</strong> Escaping, layout inheritance, partial composition, and streaming responses are real work, and the security of the whole system rests on escaping being correct by default.</li>
+      <figure>
+        <img src="https://images.unsplash.com/photo-1461749280684-dccba630e2f6?w=640&amp;q=80"
+             alt="Close-up of highlighted source code on a computer screen">
+        <figcaption>The hidden cost: the server-side templating and rendering code still has to be written and maintained.</figcaption>
+      </figure>
+      <li><strong>Fine-grained interactivity is harder.</strong> A drag, a canvas, a virtualised list, and a collaborative editor all want direct client-side control. Forcing them through round trips is the wrong shape.</li>
+      <li><strong>Debugging spans two processes.</strong> A request that produces the wrong fragment is a problem in the handler, the template, or the swap, and the browser's devtools are much less helpful than they are for client-side state.</li>
+      <li><strong>It is a real commitment.</strong> Retrofitting a server-driven interface onto an existing client-rendered application is considerably harder than starting with it.</li>
+    </ol>
+
+    <div class="callout">
+      <p><strong>Watch for the failure mode:</strong> a team adopts server-driven UI for a content site, then rebuilds a complex dashboard on top of it, fights the round trips for six months, and concludes the approach does not work. The conclusion is right; the diagnosis is wrong.</p>
+    </div>
+
+    <h2 id="verdict">A practical verdict</h2>
+
+    <p>Server-driven UI is a good fit when the interface is mostly server-shaped: forms, tables, detail pages, admin panels, documentation, and content sites. It is a poor fit when the interface is the product: real-time collaboration, drawing, audio, games, maps, or anything where the dominant cost is local computation rather than a round trip.</p>
+
+    <p>The honest summary is that it trades client-side complexity for server-side complexity, and the trade pays off only when the server is already the right place for the logic. In a codebase where the server is already authoritative for data and authorisation, that is usually the case. In a codebase that exists to put computation in the browser, it usually is not.</p>
+
+    <p>Measure before you commit. Build one representative page both ways and compare time to interactive, payload size, and the number of round trips per task. The answer is usually obvious once you have the numbers, and it is rarely the answer the architecture diagram suggested.</p>
+
+    <div class="tags">
+      <span>Architecture</span>
+      <span>Rendering</span>
+      <span>Performance</span>
+      <span>Server</span>
+    </div>
+  </article>
+</main>
+
+<footer class="site">
+  <p>© 2026 Signal &amp; Thread. Demo page for the page-aware chat widget assignment.</p>
+</footer>
+
+<script src="http://localhost:3100/widget.js"></script>
+
+</body>
+</html>

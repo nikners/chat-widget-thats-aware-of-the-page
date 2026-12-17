@@ -1,0 +1,1444 @@
+﻿'use strict';
+
+/**
+ * Backend for the page-aware chat widget.
+ *
+ * Zero runtime dependencies: node:http for the server, node:fs for files, and
+ * global fetch for the Gemini call. Nothing to npm install, so this runs on a
+ * machine with no network access (the AI call obviously still needs one).
+ *
+ * Routes
+ *   POST /api/chat      message + page context -> AI answer
+ *                       (SSE: meta/chunk/done events when the client sends
+ *                        Accept: text/event-stream; JSON otherwise)
+ *   POST /api/suggest   page context -> starter questions
+ *   POST /api/feedback  rating + optional comment -> 202
+ *   GET  /widget.js     the embeddable widget
+ *   GET  /health        liveness + config summary (never exposes the key)
+ *
+ * Every /api/* route validates the Origin header against ALLOWED_ORIGINS, so a
+ * page on an unlisted domain cannot use the backend as a free AI proxy.
+ *
+ * Registration order matters: routes are registered while the file executes,
+ * and the server only starts listening once every route is in place.
+ */
+
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const { URL } = require('node:url');
+const { randomUUID, createHash } = require('node:crypto');
+const zlib = require('node:zlib');
+
+const { loadEnv } = require('./lib/env');
+const { RateLimiter } = require('./lib/rate-limit');
+const { parseAllowedOrigins, isOriginAllowed, describeAllowedOrigins } = require('./lib/origin');
+const { redactPageContext } = require('./lib/pii');
+const { validateFeedbackPayload, storeFeedback } = require('./lib/feedback');
+const { pickImages } = require('./lib/image');
+const admin = require('./lib/admin');
+const {
+  buildSystemPrompt,
+  buildSuggestPrompt,
+  buildHeuristicSuggestions,
+  dedupeSuggestions,
+  fallbackAnswer,
+  parseSuggestions,
+  DEFAULT_SUGGESTIONS,
+  FALLBACK_PREFIX,
+} = require('./lib/prompt');
+const { askGemini, streamGemini, hasKey, MODEL, MODELS } = require('./lib/gemini');
+
+// Load .env before anything reads process.env.
+const envInfo = loadEnv(__dirname);
+
+// Number(...) on a blank or non-numeric value yields NaN, which would silently
+// break listen() and the limiter, so every numeric setting is validated.
+function num(value, fallback) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+const PORT = num(process.env.PORT, 3000);
+const HOST = process.env.HOST || '127.0.0.1';
+const RATE_LIMIT = num(process.env.RATE_LIMIT, 120);
+const RATE_WINDOW_MS = num(process.env.RATE_WINDOW_MS, 60_000);
+const FEEDBACK_RATE_LIMIT = num(process.env.FEEDBACK_RATE_LIMIT, 20);
+const FEEDBACK_WINDOW_MS = num(process.env.FEEDBACK_WINDOW_MS, 60_000);
+const BODY_LIMIT = 100 * 1024;
+const MAX_MESSAGE_CHARS = 2_000;
+const MAX_HISTORY = 10;
+const MAX_HISTORY_CHARS = 1_000;
+// Image awareness: how many page images to fetch, and how large each may be.
+// MAX_IMAGES may be 0 to turn images off entirely; num() rejects non-positive
+// values for ports/timeouts, so handle this one separately.
+const MAX_IMAGES = (() => {
+  const value = Number(process.env.MAX_IMAGES);
+  return Number.isInteger(value) && value >= 0 ? value : 3;
+})();
+const MAX_IMAGE_BYTES = num(process.env.MAX_IMAGE_BYTES, 1_500_000);
+const IMAGE_TIMEOUT_MS = num(process.env.IMAGE_TIMEOUT_MS, 5_000);
+// Response cache. Node 18 has no built-in SQLite and better-sqlite3 would add a
+// native dependency, so this is a zero-dependency JSON file cache. The key is a
+// SHA-256 of page URL + question + main content, so any content change misses.
+const CACHE_ENABLED = !/^(0|false|no|off)$/i.test(String(process.env.CACHE_ENABLED || ''));
+const CACHE_FILE = process.env.CACHE_FILE
+  ? path.resolve(__dirname, process.env.CACHE_FILE)
+  : path.join(__dirname, 'data', 'response-cache.json');
+const CACHE_TTL_MS = num(process.env.CACHE_TTL_MS, 86_400_000);
+const CACHE_MAX_ENTRIES = num(process.env.CACHE_MAX_ENTRIES, 500);
+// Admin dashboard. Local-only by default; set ADMIN_TOKEN to require a token
+// (header x-admin-token or ?token=), or ADMIN_ALLOW_NONLOCAL=1 to expose it.
+const ADMIN_TOKEN = (process.env.ADMIN_TOKEN || '').trim();
+const ADMIN_ALLOW_NONLOCAL = /^(1|true|yes|on)$/i.test(String(process.env.ADMIN_ALLOW_NONLOCAL || ''));
+const TRACE_MAX = num(process.env.TRACE_MAX, 100);
+// One-minute request buckets for the dashboard sparkline (last 30 minutes).
+const BUCKET_MS = 60_000;
+const BUCKET_COUNT = 30;
+
+const ROOT = __dirname;
+const PUBLIC_DIR = path.join(ROOT, 'public');
+const WIDGET_PATH = path.join(PUBLIC_DIR, 'widget.js');
+const FEEDBACK_LOG = process.env.FEEDBACK_LOG
+  ? path.resolve(ROOT, process.env.FEEDBACK_LOG)
+  : path.join(ROOT, 'data', 'feedback.jsonl');
+
+// An unset ALLOWED_ORIGINS stays permissive so the demo works out of the box;
+// that case is called out in the startup log.
+const ALLOWED_ORIGINS = parseAllowedOrigins(process.env.ALLOWED_ORIGINS);
+
+const limiter = new RateLimiter(RATE_LIMIT, RATE_WINDOW_MS);
+const feedbackLimiter = new RateLimiter(FEEDBACK_RATE_LIMIT, FEEDBACK_WINDOW_MS);
+
+/* ------------------------------------------------------------------ */
+/* Observability: structured JSON logs + in-memory metrics             */
+/*                                                                     */
+/* Logs are one JSON object per line so they can be piped to jq or a   */
+/* log shipper without a parser. Metrics are process-local counters,    */
+/* exposed at GET /metrics; nothing is persisted and no secrets are     */
+/* ever logged.                                                        */
+/* ------------------------------------------------------------------ */
+
+function log(level, event, fields) {
+  const entry = { ts: new Date().toISOString(), level, event };
+  if (fields) {
+    for (const key of Object.keys(fields)) {
+      if (fields[key] !== undefined) entry[key] = fields[key];
+    }
+  }
+  const line = JSON.stringify(entry);
+  if (level === 'error') console.error(line);
+  else if (level === 'warn') console.warn(line);
+  else console.log(line);
+}
+
+const metricsStart = Date.now();
+const recentFeedback = [];
+const metrics = {
+  requests: { total: 0, byRoute: {}, byMethod: {}, byStatus: {} },
+  latency: {},
+  origins: { allowed: 0, blocked: 0 },
+  chat: { requests: 0, completed: 0, failed: 0, fallbacks: 0, disconnected: 0, chunks: 0, chars: 0 },
+  feedback: { received: 0, stored: 0, rejected: 0, limited: 0, byRating: { up: 0, down: 0 } },
+  // Evaluation metrics derived from thumbs feedback: helpful rate plus a
+  // per-model/per-mode breakdown, so a regression is attributable.
+  eval: { received: 0, up: 0, down: 0, byModel: {}, byMode: {} },
+  redaction: { total: 0, byType: {} },
+  models: { usage: {}, fallbacks: 0, lastModel: null },
+  cache: { hits: 0, misses: 0, stores: 0 },
+  // Active pages (URL -> views + last seen) and unique session ids, for the
+  // admin dashboard. Both are bounded: pages to the most recent 50, sessions
+  // to a Set that only grows with distinct ids seen this process.
+  pages: new Map(),
+  sessions: new Set(),
+  trace: [],
+  buckets: [],
+};
+
+/** Tally one request into the current one-minute bucket (bounded ring). */
+function recordBucket(status) {
+  const minute = Math.floor(Date.now() / BUCKET_MS);
+  let last = metrics.buckets[metrics.buckets.length - 1];
+  if (!last || last.minute !== minute) {
+    last = { minute, count: 0, errors: 0 };
+    metrics.buckets.push(last);
+    if (metrics.buckets.length > BUCKET_COUNT) metrics.buckets.shift();
+  }
+  last.count += 1;
+  if (status >= 500) last.errors += 1;
+}
+
+/** Record a page view for the admin dashboard (bounded to the newest 50). */
+function recordPage(url) {
+  const value = String(url || '').trim().slice(0, 500);
+  if (!value) return;
+  const entry = metrics.pages.get(value) || { count: 0, lastSeen: 0 };
+  entry.count += 1;
+  entry.lastSeen = Date.now();
+  metrics.pages.set(value, entry);
+  if (metrics.pages.size > 50) {
+    const oldest = [...metrics.pages.entries()].sort((a, b) => a[1].lastSeen - b[1].lastSeen);
+    for (let i = 0; i < metrics.pages.size - 50; i += 1) metrics.pages.delete(oldest[i][0]);
+  }
+}
+
+/** Append one request to the in-memory trace ring. */
+function recordTrace(entry) {
+  metrics.trace.unshift(entry);
+  if (metrics.trace.length > TRACE_MAX) metrics.trace.length = TRACE_MAX;
+}
+
+/** Coarse route key so metrics do not grow with arbitrary 404 paths. */
+function routeKey(method, pathname) {
+  if (pathname === '/api/chat' && method === 'POST') return 'POST /api/chat';
+  if (pathname === '/api/suggest' && method === 'POST') return 'POST /api/suggest';
+  if (pathname === '/api/feedback' && method === 'POST') return 'POST /api/feedback';
+  if (pathname === '/widget.js' && method === 'GET') return 'GET /widget.js';
+  if (pathname === '/health' && method === 'GET') return 'GET /health';
+  if (pathname === '/metrics' && method === 'GET') return 'GET /metrics';
+  if (pathname === '/admin/analytics' && method === 'GET') return 'GET /admin/analytics';
+  if (pathname === '/admin/trace' && method === 'GET') return 'GET /admin/trace';
+  if (pathname === '/admin/settings' && method === 'GET') return 'GET /admin/settings';
+  if ((pathname === '/' || pathname === '/index.html') && method === 'GET') return 'GET /';
+  return 'other';
+}
+
+function recordLatency(route, ms, status) {
+  const entry = metrics.latency[route] || (metrics.latency[route] = { count: 0, totalMs: 0, maxMs: 0, errors: 0 });
+  entry.count += 1;
+  entry.totalMs += ms;
+  if (ms > entry.maxMs) entry.maxMs = ms;
+  if (status >= 500) entry.errors += 1;
+  const cls = status >= 500 ? '5xx' : status >= 400 ? '4xx' : status >= 300 ? '3xx' : '2xx';
+  metrics.requests.byStatus[cls] = (metrics.requests.byStatus[cls] || 0) + 1;
+}
+
+/** Record which model actually served a request (primary or fallback). */
+function recordModel(model, info) {
+  if (!model) return;
+  metrics.models.usage[model] = (metrics.models.usage[model] || 0) + 1;
+  metrics.models.lastModel = model;
+  if (info && info.fallback) metrics.models.fallbacks += 1;
+}
+
+/** Tally a thumbs vote into the evaluation metrics. */
+function recordEval(record) {
+  const e = metrics.eval;
+  e.received += 1;
+  if (record.rating === 'up') e.up += 1;
+  else if (record.rating === 'down') e.down += 1;
+
+  const mode = record.mode || 'unknown';
+  const modeEntry = e.byMode[mode] || (e.byMode[mode] = { up: 0, down: 0 });
+  modeEntry[record.rating] += 1;
+
+  const model = record.model || mode;
+  const modelEntry = e.byModel[model] || (e.byModel[model] = { up: 0, down: 0 });
+  modelEntry[record.rating] += 1;
+}
+
+function recordRedaction(redacted) {
+  if (!redacted || !redacted.redactions) return;
+  metrics.redaction.total += redacted.redactions;
+  const counts = redacted.counts || {};
+  for (const type of Object.keys(counts)) {
+    metrics.redaction.byType[type] = (metrics.redaction.byType[type] || 0) + counts[type];
+  }
+}
+
+/** Keep a small, comment-free ring for the metrics dashboard. */
+function pushRecentFeedback(record) {
+  recentFeedback.unshift({
+    id: record.id,
+    rating: record.rating,
+    sessionId: record.sessionId || null,
+    messageId: record.messageId || null,
+    mode: record.mode || null,
+    model: record.model || null,
+    receivedAt: record.receivedAt,
+  });
+  if (recentFeedback.length > 10) recentFeedback.pop();
+}
+
+/** Helpful rate plus per-model/per-mode tallies for the metrics dashboard. */
+function evalSnapshot() {
+  const e = metrics.eval;
+  const rated = e.up + e.down;
+  return {
+    received: e.received,
+    up: e.up,
+    down: e.down,
+    helpfulRate: rated ? Number((e.up / rated).toFixed(3)) : null,
+    byModel: e.byModel,
+    byMode: e.byMode,
+  };
+}
+
+function metricsSnapshot() {
+  const latency = {};
+  for (const route of Object.keys(metrics.latency)) {
+    const l = metrics.latency[route];
+    latency[route] = {
+      count: l.count,
+      avgMs: l.count ? Number((l.totalMs / l.count).toFixed(1)) : 0,
+      maxMs: Number(l.maxMs.toFixed(1)),
+      errors: l.errors,
+    };
+  }
+  return {
+    ok: true,
+    startedAt: new Date(metricsStart).toISOString(),
+    uptimeSec: Math.round((Date.now() - metricsStart) / 1000),
+    requests: metrics.requests,
+    latency,
+    chat: metrics.chat,
+    feedback: { ...metrics.feedback, recent: recentFeedback.slice() },
+    eval: evalSnapshot(),
+    redaction: metrics.redaction,
+    models: metrics.models,
+    sessions: { count: metrics.sessions.size },
+    pages: [...metrics.pages.entries()]
+      .map(([url, value]) => ({ url, count: value.count, lastSeen: new Date(value.lastSeen).toISOString() }))
+      .sort((a, b) => (a.lastSeen < b.lastSeen ? 1 : -1))
+      .slice(0, 25),
+    cache: { ...metrics.cache, size: cache.size, enabled: CACHE_ENABLED, ttlMs: CACHE_TTL_MS },
+    rateLimit: { requests: RATE_LIMIT, windowMs: RATE_WINDOW_MS },
+    feedbackRateLimit: { requests: FEEDBACK_RATE_LIMIT, windowMs: FEEDBACK_WINDOW_MS },
+    origins: { ...metrics.origins, allowedOrigins: describeAllowedOrigins(ALLOWED_ORIGINS) },
+    traceMax: TRACE_MAX,
+  };
+}
+
+function handleMetrics(res) {
+  sendJson(res, 200, metricsSnapshot());
+}
+
+/* ------------------------------------------------------------------ */
+/* Response cache (zero-dependency file cache)                         */
+/*                                                                     */
+/* Key = SHA-256(page URL + question + main content). A content change  */
+/* therefore produces a different key and misses; stale entries expire  */
+/* by TTL and are pruned to a maximum count. Only successful AI replies  */
+/* are cached. The file is written atomically (tmp + rename) and writes  */
+/* are serialised so concurrent requests cannot corrupt it.             */
+/* ------------------------------------------------------------------ */
+
+let cache = new Map();
+let cacheWriteChain = Promise.resolve();
+
+function hashContext(pageUrl, question, mainContent) {
+  return createHash('sha256')
+    .update(String(pageUrl || ''), 'utf8')
+    .update('\n', 'utf8')
+    .update(String(question || ''), 'utf8')
+    .update('\n', 'utf8')
+    .update(String(mainContent || ''), 'utf8')
+    .digest('hex');
+}
+
+function pruneCache() {
+  const now = Date.now();
+  for (const [key, value] of cache) {
+    if (!value || !value.createdAt || now - value.createdAt > CACHE_TTL_MS) cache.delete(key);
+  }
+  if (cache.size > CACHE_MAX_ENTRIES) {
+    const oldest = [...cache.entries()].sort(
+      (a, b) => (a[1].createdAt || 0) - (b[1].createdAt || 0)
+    );
+    const drop = cache.size - CACHE_MAX_ENTRIES;
+    for (let i = 0; i < drop; i += 1) cache.delete(oldest[i][0]);
+  }
+}
+
+function loadCache() {
+  if (!CACHE_ENABLED) return;
+  try {
+    const raw = fs.readFileSync(CACHE_FILE, 'utf8');
+    const data = JSON.parse(raw);
+    if (data && data.entries && typeof data.entries === 'object') {
+      for (const [key, value] of Object.entries(data.entries)) {
+        if (value && typeof value.reply === 'string' && value.createdAt) cache.set(key, value);
+      }
+    }
+  } catch {
+    // First run or a corrupt file: start empty.
+  }
+  pruneCache();
+  metrics.cache.size = cache.size;
+}
+
+function saveCache() {
+  if (!CACHE_ENABLED) return cacheWriteChain;
+  const entries = {};
+  for (const [key, value] of cache) entries[key] = value;
+  const payload = JSON.stringify({ version: 1, entries });
+  cacheWriteChain = cacheWriteChain
+    .then(() => fs.promises.mkdir(path.dirname(CACHE_FILE), { recursive: true }))
+    .then(() => fs.promises.writeFile(CACHE_FILE + '.tmp', payload, 'utf8'))
+    .then(() => fs.promises.rename(CACHE_FILE + '.tmp', CACHE_FILE))
+    .catch((err) => console.error(`[cache] write failed: ${err.message}`));
+  return cacheWriteChain;
+}
+
+function cacheGet(key) {
+  if (!CACHE_ENABLED) return null;
+  const value = cache.get(key);
+  if (!value) {
+    metrics.cache.misses += 1;
+    return null;
+  }
+  if (Date.now() - value.createdAt > CACHE_TTL_MS) {
+    cache.delete(key);
+    metrics.cache.misses += 1;
+    return null;
+  }
+  metrics.cache.hits += 1;
+  return value;
+}
+
+function cachePut(key, reply, mode, model) {
+  if (!CACHE_ENABLED || mode !== 'ai' || !reply) return;
+  cache.set(key, { reply, mode, model: model || null, createdAt: Date.now() });
+  metrics.cache.stores += 1;
+  metrics.cache.size = cache.size;
+  pruneCache();
+  metrics.cache.size = cache.size;
+  saveCache();
+  log('info', 'cache.store', { chars: reply.length, model: model || null, size: cache.size });
+}
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+};
+
+/**
+ * CORS headers.
+ *
+ * The allowlist is reflected rather than `*`, because a wildcard would let any
+ * page read the response. `origin` of null means the request was rejected, so
+ * no CORS header is emitted and the browser blocks the page from reading it.
+ * With no Origin header (curl, tests) `*` is harmless, since CORS does not
+ * apply to non-browser clients.
+ */
+function applyCors(res, origin = '*') {
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Max-Age', '600');
+  res.setHeader('Vary', 'Origin');
+}
+
+function sendJson(res, status, payload) {
+  const body = JSON.stringify(payload);
+  applyCors(res, res.corsOrigin === undefined ? '*' : res.corsOrigin);
+  const headers = {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store',
+  };
+  if (res.requestId) headers['X-Request-Id'] = res.requestId;
+  res.writeHead(status, headers);
+  res.end(body);
+}
+
+function sendText(res, status, body, type = 'text/plain; charset=utf-8') {
+  applyCors(res);
+  const headers = {
+    'Content-Type': type,
+    'Content-Length': Buffer.byteLength(body),
+  };
+  if (res.requestId) headers['X-Request-Id'] = res.requestId;
+  res.writeHead(status, headers);
+  res.end(body);
+}
+
+/** Best-effort client IP, respecting the usual proxy header. */
+function clientIp(req) {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.length) return forwarded.split(',')[0].trim();
+  return req.socket?.remoteAddress || 'unknown';
+}
+
+/** Read a request body with a hard byte cap. */
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let settled = false;
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        fail(Object.assign(new Error('payload too large'), { status: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+
+    req.on('error', fail);
+  });
+}
+
+/**
+ * Validate the incoming payload. Clients can send anything, so every field is
+ * type-checked here rather than trusted.
+ */
+function validateChatPayload(body, { requireMessage = true } = {}) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { error: 'request body must be a JSON object' };
+  }
+
+  const { message, pageContext, history, sessionId } = body;
+
+  // /api/suggest carries only page context, so it opts out of the message
+  // requirement rather than sending a dummy one.
+  if (requireMessage) {
+    if (typeof message !== 'string' || !message.trim()) {
+      return { error: '"message" is required and must be a non-empty string' };
+    }
+    if (message.length > MAX_MESSAGE_CHARS) {
+      return { error: `"message" exceeds ${MAX_MESSAGE_CHARS} characters` };
+    }
+  }
+
+  let cleanHistory = [];
+  if (history !== undefined) {
+    if (!Array.isArray(history)) return { error: '"history" must be an array' };
+    const kept = [];
+    for (const entry of history) {
+      if (!entry || typeof entry !== 'object') continue;
+      const { role, content } = entry;
+      if (role !== 'user' && role !== 'assistant') continue;
+      if (typeof content !== 'string' || !content.trim()) continue;
+      kept.push({ role, content: content.slice(0, MAX_HISTORY_CHARS) });
+    }
+    cleanHistory = kept.slice(-MAX_HISTORY);
+  }
+
+  let cleanContext = {};
+  if (pageContext !== undefined) {
+    if (!pageContext || typeof pageContext !== 'object' || Array.isArray(pageContext)) {
+      return { error: '"pageContext" must be an object' };
+    }
+    const pickString = (value) => (typeof value === 'string' ? value : '');
+    const images = Array.isArray(pageContext.images)
+      ? pageContext.images
+          .slice(0, 12)
+          .map((img) => ({
+            url: pickString(img && img.url).slice(0, 500),
+            alt: pickString(img && img.alt).slice(0, 200),
+            caption: pickString(img && img.caption).slice(0, 200),
+          }))
+          .filter((img) => /^https?:\/\//i.test(img.url))
+      : [];
+
+    cleanContext = {
+      url: pickString(pageContext.url).slice(0, 500),
+      title: pickString(pageContext.title).slice(0, 300),
+      metaDescription: pickString(pageContext.metaDescription).slice(0, 500),
+      structuredData: pickString(pageContext.structuredData).slice(0, 1_000),
+      mainContent: pickString(pageContext.mainContent).slice(0, 10_000),
+      selectedText: pickString(pageContext.selectedText).slice(0, 2_000),
+      images,
+    };
+  }
+
+  const cleanSessionId = typeof sessionId === 'string' ? sessionId.slice(0, 100) : '';
+
+  return {
+    value: {
+      message: typeof message === 'string' ? message.trim() : '',
+      pageContext: cleanContext,
+      history: cleanHistory,
+      sessionId: cleanSessionId,
+    },
+  };
+}
+
+/** Shared 429 response for the per-IP limiters. */
+function rejectRateLimited(res, ip, retryAfter, label) {
+  res.setHeader('Retry-After', String(retryAfter));
+  sendJson(res, 429, { error: `rate limit exceeded, retry in ${retryAfter}s` });
+  if (label === '/api/feedback') metrics.feedback.limited += 1;
+  log('warn', 'ratelimit.blocked', { route: label, ip, retryAfter });
+}
+
+/**
+ * True when the client asked for an event stream.
+ *
+ * Content negotiation rather than an unconditional switch: the bundled widget
+ * sends `Accept: text/event-stream`, while a plain JSON client (curl, the
+ * smoke test, an older embed) keeps the original response shape. That is the
+ * "safe fallback when streaming is unavailable" at the transport level.
+ */
+function wantsSse(req) {
+  const accept = req.headers.accept;
+  return typeof accept === 'string' && accept.toLowerCase().includes('text/event-stream');
+}
+
+/** Write one SSE frame. JSON.stringify keeps the payload on a single line. */
+function writeSse(res, event, data) {
+  if (res.writableEnded || res.destroyed) return;
+  res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+function beginSse(res) {
+  applyCors(res, res.corsOrigin === undefined ? '*' : res.corsOrigin);
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    // Stops nginx-style proxies from buffering the stream into one blob.
+    'X-Accel-Buffering': 'no',
+  });
+  // Nagle's algorithm would hold small chunks back; the widget needs each
+  // delta as it arrives.
+  if (res.socket && typeof res.socket.setNoDelay === 'function') res.socket.setNoDelay(true);
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+  else res.write('');
+}
+
+/**
+ * Stream a chat answer as SSE: meta, zero or more chunk, then done; error
+ * replaces the tail when something goes wrong.
+ *
+ * A client that hangs up aborts the upstream Gemini request instead of leaving
+ * it running to completion and spending quota on a reply nobody will read.
+ */
+async function handleChatSse(req, res, { message, safeContext, history, sessionId, systemPrompt, started, images, cacheKey }) {
+  const controller = new AbortController();
+  let finished = false;
+  let clientGone = false;
+
+  const onClose = () => {
+    if (finished) return;
+    clientGone = true;
+    controller.abort();
+  };
+  res.on('close', onClose);
+
+  beginSse(res);
+
+  const mode = hasKey() ? 'ai' : 'fallback';
+  writeSse(res, 'meta', {
+    type: 'meta',
+    sessionId: sessionId || null,
+    mode,
+    model: mode === 'ai' ? MODEL : null,
+  });
+
+  // No key configured: answer from the page text so the demo still works.
+  if (mode === 'fallback') {
+    const reply = FALLBACK_PREFIX + fallbackAnswer(message, safeContext);
+    writeSse(res, 'chunk', { text: reply });
+    writeSse(res, 'done', { mode: 'fallback' });
+    metrics.chat.completed += 1;
+    metrics.chat.fallbacks += 1;
+    metrics.chat.chunks += 1;
+    metrics.chat.chars += reply.length;
+    log('info', 'chat.complete', {
+      sessionId: sessionId || null, mode: 'fallback',
+      latencyMs: Date.now() - started, chunks: 1, chars: reply.length,
+    });
+    finished = true;
+    if (!res.writableEnded && !res.destroyed) res.end();
+    return;
+  }
+
+  let streamed = false;
+  let chunkCount = 0;
+  let usedModel = null;
+  const noteModel = (model, info) => {
+    usedModel = model;
+    recordModel(model, info);
+  };
+
+  try {
+    const reply = await streamGemini({
+      systemPrompt,
+      history,
+      userMessage: message,
+      signal: controller.signal,
+      images,
+      onModel: noteModel,
+      onText: (delta) => {
+        streamed = true;
+        chunkCount += 1;
+        writeSse(res, 'chunk', { text: delta });
+      },
+    });
+    metrics.chat.chunks += chunkCount;
+    metrics.chat.chars += reply.length;
+    metrics.chat.completed += 1;
+    cachePut(cacheKey, reply, 'ai', usedModel);
+
+    if (!clientGone) {
+      writeSse(res, 'done', { mode: 'ai' });
+      log('info', 'chat.complete', {
+        sessionId: sessionId || null,
+        mode: 'ai',
+        model: usedModel,
+        fallback: usedModel ? usedModel !== MODEL : false,
+        latencyMs: Date.now() - started,
+        chunks: chunkCount,
+        chars: reply.length,
+      });
+    }
+  } catch (err) {
+    if (err.code === 'CLIENT_DISCONNECT' || clientGone) {
+      // Nothing to report: the reader left.
+      metrics.chat.disconnected += 1;
+      log('info', 'chat.disconnect', { sessionId: sessionId || null, latencyMs: Date.now() - started });
+    } else if (!streamed) {
+      // Streaming failed before any text reached the client. Fall back to the
+      // non-streaming path, which carries its own model fallback chain.
+      log('warn', 'chat.stream_unavailable', {
+        sessionId: sessionId || null,
+        error: err.message,
+        latencyMs: Date.now() - started,
+      });
+      try {
+        const reply = await askGemini({ systemPrompt, history, userMessage: message, onModel: noteModel, images });
+        writeSse(res, 'chunk', { text: reply });
+        writeSse(res, 'done', { mode: 'ai', fallback: true });
+        metrics.chat.completed += 1;
+        metrics.chat.fallbacks += 1;
+        metrics.chat.chars += reply.length;
+        metrics.chat.chunks += 1;
+        cachePut(cacheKey, reply, 'ai', usedModel);
+        log('info', 'chat.complete', {
+          sessionId: sessionId || null,
+          mode: 'ai',
+          model: usedModel,
+          transportFallback: true,
+          fallback: usedModel ? usedModel !== MODEL : false,
+          latencyMs: Date.now() - started,
+          chunks: 1,
+          chars: reply.length,
+        });
+      } catch (fallbackErr) {
+        metrics.chat.failed += 1;
+        const rateLimited = fallbackErr.status === 429 || /rate limited/i.test(fallbackErr.message);
+        log('error', 'chat.error', {
+          sessionId: sessionId || null,
+          status: rateLimited ? 429 : 502,
+          error: fallbackErr.message,
+          latencyMs: Date.now() - started,
+        });
+        writeSse(res, 'error', {
+          error: rateLimited
+            ? 'The AI service is rate limited right now. Please wait a moment and try again.'
+            : 'the AI service could not be reached. Check the server log and the API key.',
+          status: rateLimited ? 429 : 502,
+        });
+        writeSse(res, 'done', { mode: 'error' });
+      }
+    } else {
+      metrics.chat.failed += 1;
+      log('error', 'chat.error', {
+        sessionId: sessionId || null,
+        status: 502,
+        error: err.message,
+        latencyMs: Date.now() - started,
+      });
+      writeSse(res, 'error', {
+        error: 'The response was interrupted before it finished. Please try again.',
+        status: 502,
+      });
+      writeSse(res, 'done', { mode: 'error' });
+    }
+  } finally {
+    finished = true;
+    if (!res.writableEnded && !res.destroyed) res.end();
+  }
+}
+
+/** Original single-JSON response, for clients that did not ask for SSE. */
+async function handleChatJson(req, res, { message, safeContext, history, sessionId, systemPrompt, started, images, cacheKey }) {
+  // No key configured: answer from the page text so the demo still works.
+  if (!hasKey()) {
+    const reply = FALLBACK_PREFIX + fallbackAnswer(message, safeContext);
+    metrics.chat.completed += 1;
+    metrics.chat.fallbacks += 1;
+    metrics.chat.chars += reply.length;
+    log('info', 'chat.complete', {
+      sessionId: sessionId || null, mode: 'fallback',
+      latencyMs: Date.now() - started, chars: reply.length,
+    });
+    sendJson(res, 200, { reply, mode: 'fallback' });
+    return;
+  }
+
+  var usedModel = null;
+  try {
+    const reply = await askGemini({
+      systemPrompt,
+      history,
+      userMessage: message,
+      images,
+      onModel: (model, info) => { usedModel = model; recordModel(model, info); },
+    });
+    metrics.chat.completed += 1;
+    metrics.chat.chars += reply.length;
+    cachePut(cacheKey, reply, 'ai', usedModel);
+    log('info', 'chat.complete', {
+      sessionId: sessionId || null,
+      mode: 'ai',
+      model: usedModel,
+      fallback: usedModel ? usedModel !== MODEL : false,
+      latencyMs: Date.now() - started,
+      chars: reply.length,
+    });
+    sendJson(res, 200, { reply, mode: 'ai', model: usedModel });
+  } catch (err) {
+    metrics.chat.failed += 1;
+    const rateLimited = err.status === 429 || /rate limited/i.test(err.message);
+    log('error', 'chat.error', {
+      sessionId: sessionId || null,
+      status: rateLimited ? 429 : 502,
+      error: err.message,
+      latencyMs: Date.now() - started,
+    });
+    sendJson(res, rateLimited ? 429 : 502, {
+      error: rateLimited
+        ? 'The AI service is rate limited right now. Please wait a moment and try again.'
+        : 'the AI service could not be reached. Check the server log and the API key.',
+    });
+  }
+}
+
+async function handleChat(req, res) {
+  const ip = clientIp(req);
+  const { allowed, remaining, retryAfter } = limiter.check(ip);
+
+  if (!allowed) {
+    rejectRateLimited(res, ip, retryAfter, '/api/chat');
+    return;
+  }
+
+  res.setHeader('X-RateLimit-Remaining', String(remaining));
+
+  let parsed;
+  try {
+    const raw = await readBody(req, BODY_LIMIT);
+    if (!raw.trim()) {
+      sendJson(res, 400, { error: 'request body is empty' });
+      return;
+    }
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    const status = err.status === 413 ? 413 : 400;
+    sendJson(res, status, { error: err.status === 413 ? 'payload too large' : 'request body is not valid JSON' });
+    return;
+  }
+
+  const { error, value } = validateChatPayload(parsed);
+  if (error) {
+    sendJson(res, 400, { error });
+    return;
+  }
+
+  const { message, pageContext, history, sessionId } = value;
+  const started = Date.now();
+  const requestId = res.requestId || null;
+  metrics.chat.requests += 1;
+  if (sessionId) metrics.sessions.add(sessionId);
+  recordPage(pageContext.url);
+  log('info', 'chat.start', {
+    requestId,
+    sessionId: sessionId || null,
+    mode: hasKey() ? 'ai' : 'fallback',
+    messageChars: message.length,
+    history: history.length,
+  });
+
+  // Redact before the prompt is built: the model never needs a card number or
+  // an email address to answer a question about a page.
+  const redacted = redactPageContext(pageContext);
+  const safeContext = redacted.pageContext;
+  recordRedaction(redacted);
+  if (redacted.redactions > 0) {
+    log('info', 'redaction', {
+      route: '/api/chat',
+      sessionId: sessionId || null,
+      total: redacted.redactions,
+      byType: redacted.counts,
+    });
+  }
+  // Cache lookup: the key includes the page URL, question and main content, so
+  // a content change is a miss. A hit returns immediately, with no model or
+  // image work.
+  const cacheKey = hashContext(safeContext.url, message, safeContext.mainContent);
+  if (hasKey()) {
+    const hit = cacheGet(cacheKey);
+    if (hit) {
+      log('info', 'cache.hit', {
+        sessionId: sessionId || null,
+        chars: hit.reply.length,
+        model: hit.model || null,
+      });
+      if (wantsSse(req)) {
+        beginSse(res);
+        writeSse(res, 'meta', {
+          type: 'meta',
+          sessionId: sessionId || null,
+          mode: 'ai',
+          model: hit.model || MODEL,
+          cached: true,
+        });
+        writeSse(res, 'chunk', { text: hit.reply });
+        writeSse(res, 'done', { mode: 'ai', cached: true });
+        if (!res.writableEnded && !res.destroyed) res.end();
+      } else {
+        sendJson(res, 200, { reply: hit.reply, mode: 'ai', model: hit.model || MODEL, cached: true });
+      }
+      return;
+    }
+  }
+
+  // Fetch a few validated page images and attach them to the model request.
+  // Failures are non-fatal: the chat continues text-only.
+  let images = [];
+  if (hasKey() && Array.isArray(safeContext.images) && safeContext.images.length) {
+    images = await pickImages(safeContext.images, safeContext.url, {
+      maxImages: MAX_IMAGES,
+      maxBytes: MAX_IMAGE_BYTES,
+      timeoutMs: IMAGE_TIMEOUT_MS,
+    });
+    if (images.length) {
+      log('info', 'images.selected', {
+        sessionId: sessionId || null,
+        count: images.length,
+        types: images.map((img) => img.mimeType),
+      });
+    }
+  }
+  // Pass a prompt *builder*, not a fixed string. If a model cannot accept
+  // inline images, lib/gemini.js retries it text-only and calls this again
+  // with withImages:false, so the prompt stops advertising image URLs the
+  // model cannot see. The image list in the prompt and the inlineData parts
+  // are therefore always in sync.
+  const systemPrompt = ({ withImages }) =>
+    buildSystemPrompt(safeContext, {
+      includeImages: withImages && images.length > 0,
+      // Ranking key: oversized pages keep the sentences that answer THIS
+      // question instead of the DOM's opening paragraphs.
+      query: message,
+    });
+
+  const ctx = { message, safeContext, history, sessionId, systemPrompt, started, images, cacheKey };
+  if (wantsSse(req)) await handleChatSse(req, res, ctx);
+  else await handleChatJson(req, res, ctx);
+}
+
+/**
+ * Starter questions, generated from the current page.
+ *
+ * This is a separate endpoint because it is a different kind of request: no
+ * conversation history, and the model replies with a JSON array rather than
+ * prose. It also degrades rather than failing, since a panel with no chips is
+ * perfectly usable.
+ */
+async function handleSuggest(req, res) {
+  const ip = clientIp(req);
+  const { allowed, remaining, retryAfter } = limiter.check(ip);
+
+  if (!allowed) {
+    rejectRateLimited(res, ip, retryAfter, '/api/suggest');
+    return;
+  }
+  res.setHeader('X-RateLimit-Remaining', String(remaining));
+
+  let parsed;
+  try {
+    const raw = await readBody(req, BODY_LIMIT);
+    parsed = raw.trim() ? JSON.parse(raw) : {};
+  } catch (err) {
+    sendJson(res, err.status === 413 ? 413 : 400, { error: 'invalid JSON body' });
+    return;
+  }
+
+  const { error, value } = validateChatPayload(parsed, { requireMessage: false });
+  if (error) {
+    sendJson(res, 400, { error });
+    return;
+  }
+
+  const { pageContext: rawContext } = value;
+  const redacted = redactPageContext(rawContext);
+  const pageContext = redacted.pageContext;
+  // Earlier user questions, so generated chips never repeat what was asked.
+  const asked = (value.history || [])
+    .filter((m) => m && m.role === 'user' && typeof m.content === 'string')
+    .map((m) => m.content)
+    .slice(-6);
+  // Structure-derived questions: heading outline, prices, JSON-LD, FAQ text.
+  // Used before the static defaults and to backfill deduped-out AI chips.
+  const heuristic = dedupeSuggestions(buildHeuristicSuggestions(pageContext), asked);
+  recordRedaction(redacted);
+  if (redacted.redactions > 0) {
+    log('info', 'redaction', {
+      route: '/api/suggest',
+      total: redacted.redactions,
+      byType: redacted.counts,
+    });
+  }
+
+  // Nothing readable on the page: generic prompts beat a hallucinated guess.
+  if (!pageContext.mainContent || pageContext.mainContent.length < 200) {
+    sendJson(res, 200, { suggestions: heuristic.length ? heuristic : DEFAULT_SUGGESTIONS, mode: 'default' });
+    return;
+  }
+
+  if (!hasKey()) {
+    sendJson(res, 200, { suggestions: heuristic.length ? heuristic : DEFAULT_SUGGESTIONS, mode: 'default' });
+    return;
+  }
+
+  var usedModel = null;
+  const started = Date.now();
+  try {
+    const systemPrompt = buildSuggestPrompt(pageContext, { asked });
+    const raw = await askGemini({
+      systemPrompt,
+      history: [],
+      userMessage: 'Write 4 starter questions for this page. JSON array only.',
+      onModel: (model, info) => { usedModel = model; recordModel(model, info); },
+    });
+
+    // Dedupe the model's chips against what the visitor already asked, then
+    // internally. Heuristic chips backfill any slots the dedupe emptied, so
+    // a returning visitor still gets a full row instead of one lonely chip.
+    const suggestions = dedupeSuggestions(parseSuggestions(raw), asked);
+    if (!suggestions.length) {
+      // Unparseable output is common enough to be expected, not exceptional.
+      log('info', 'suggest.complete', {
+        mode: 'default', reason: heuristic.length ? 'deduped-to-empty' : 'unparseable', model: usedModel,
+        latencyMs: Date.now() - started,
+      });
+      sendJson(res, 200, { suggestions: heuristic.length ? heuristic : DEFAULT_SUGGESTIONS, mode: 'default' });
+      return;
+    }
+    const filled = suggestions.concat(heuristic.filter((h) => !suggestions.some((s) => s === h))).slice(0, 4);
+
+    log('info', 'suggest.complete', {
+      mode: 'ai',
+      model: usedModel,
+      fallback: usedModel ? usedModel !== MODEL : false,
+      count: filled.length,
+      latencyMs: Date.now() - started,
+    });
+    sendJson(res, 200, { suggestions: filled, mode: 'ai' });
+  } catch (err) {
+    log('warn', 'suggest.fallback', {
+      error: err.message,
+      status: err.status || null,
+      latencyMs: Date.now() - started,
+    });
+    sendJson(res, 200, { suggestions: heuristic.length ? heuristic : DEFAULT_SUGGESTIONS, mode: 'default' });
+  }
+}
+
+/**
+ * Feedback on an answer.
+ *
+ * A separate limiter because one annoyed visitor should not be able to exhaust
+ * the chat quota with thumbs-down clicks, and because feedback is cheap enough
+ * to allow more of it than chats. The Origin gate runs in the dispatcher for
+ * every /api route, so a disallowed page never reaches this handler.
+ */
+async function handleFeedback(req, res) {
+  const ip = clientIp(req);
+  const { allowed, remaining, retryAfter } = feedbackLimiter.check(ip);
+
+  if (!allowed) {
+    rejectRateLimited(res, ip, retryAfter, '/api/feedback');
+    return;
+  }
+  res.setHeader('X-RateLimit-Remaining', String(remaining));
+
+  let parsed;
+  try {
+    const raw = await readBody(req, BODY_LIMIT);
+    if (!raw.trim()) {
+      sendJson(res, 400, { error: 'request body is empty' });
+      return;
+    }
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    sendJson(res, err.status === 413 ? 413 : 400, {
+      error: err.status === 413 ? 'payload too large' : 'request body is not valid JSON',
+    });
+    return;
+  }
+
+  const { error, value } = validateFeedbackPayload(parsed);
+  if (error) {
+    metrics.feedback.rejected += 1;
+    log('warn', 'feedback.rejected', { error, ip });
+    sendJson(res, 400, { error });
+    return;
+  }
+
+  metrics.feedback.received += 1;
+  metrics.feedback.byRating[value.rating] = (metrics.feedback.byRating[value.rating] || 0) + 1;
+  recordEval(value);
+  if (value.pageUrl) recordPage(value.pageUrl);
+
+  const record = {
+    id: randomUUID(),
+    receivedAt: new Date().toISOString(),
+    ...value,
+  };
+
+  let stored = false;
+  try {
+    await storeFeedback(record, { file: FEEDBACK_LOG });
+    stored = true;
+    metrics.feedback.stored += 1;
+    pushRecentFeedback(record);
+  } catch (err) {
+    // The visitor took the trouble to rate an answer; a disk problem should
+    // not turn that into an error dialog. Log loudly and still accept it.
+    log('error', 'feedback.store_failed', { id: record.id, file: FEEDBACK_LOG, error: err.message });
+  }
+
+  log('info', 'feedback.received', {
+    id: record.id,
+    requestId: res.requestId || null,
+    rating: record.rating,
+    sessionId: record.sessionId || null,
+    messageId: record.messageId || null,
+    mode: record.mode || null,
+    model: record.model || null,
+    hasComment: Boolean(record.comment),
+    stored,
+  });
+
+  sendJson(res, 202, { ok: true, id: record.id });
+}
+
+/* ------------------------------------------------------------------ */
+/* Admin dashboard (local-only by default)                             */
+/* ------------------------------------------------------------------ */
+
+function adminAccess(req, url) {
+  return admin.authorize({
+    ip: clientIp(req),
+    token: ADMIN_TOKEN,
+    providedToken: admin.providedToken(req, url),
+    allowNonLocal: ADMIN_ALLOW_NONLOCAL,
+  });
+}
+
+function handleAdminAnalytics(req, res, url) {
+  const access = adminAccess(req, url);
+  if (!access.ok) {
+    log('warn', 'admin.blocked', { route: '/admin/analytics', ip: clientIp(req), reason: access.reason });
+    sendJson(res, 403, { error: 'admin is local-only' });
+    return;
+  }
+  sendText(res, 200, admin.renderAnalyticsHtml(), 'text/html; charset=utf-8');
+}
+
+function handleAdminTrace(req, res, url) {
+  const access = adminAccess(req, url);
+  if (!access.ok) {
+    log('warn', 'admin.blocked', { route: '/admin/trace', ip: clientIp(req), reason: access.reason });
+    sendJson(res, 403, { error: 'admin is local-only' });
+    return;
+  }
+  sendJson(res, 200, {
+    ok: true,
+    requestId: res.requestId || null,
+    trace: metrics.trace.slice(),
+    buckets: metrics.buckets.map((b) => ({
+      minute: new Date(b.minute * BUCKET_MS).toISOString(),
+      count: b.count,
+      errors: b.errors,
+    })),
+  });
+}
+
+function handleAdminSettings(req, res, url) {
+  const access = adminAccess(req, url);
+  if (!access.ok) {
+    log('warn', 'admin.blocked', { route: '/admin/settings', ip: clientIp(req), reason: access.reason });
+    sendJson(res, 403, { error: 'admin is local-only' });
+    return;
+  }
+  sendText(res, 200, admin.renderSettingsHtml(), 'text/html; charset=utf-8');
+}
+
+function handleHealth(res) {
+  sendJson(res, 200, {
+    ok: true,
+    model: MODEL,
+    apiKeyConfigured: hasKey(),
+    models: MODELS,
+    envFileFound: envInfo.found,
+    envKeys: envInfo.keys,
+    rateLimit: { requests: RATE_LIMIT, windowMs: RATE_WINDOW_MS },
+    feedbackRateLimit: { requests: FEEDBACK_RATE_LIMIT, windowMs: FEEDBACK_WINDOW_MS },
+    allowedOrigins: describeAllowedOrigins(ALLOWED_ORIGINS),
+    admin: {
+      localOnly: !ADMIN_ALLOW_NONLOCAL && !ADMIN_TOKEN,
+      tokenConfigured: Boolean(ADMIN_TOKEN),
+      allowNonLocal: ADMIN_ALLOW_NONLOCAL,
+    },
+  });
+}
+
+// Compress the widget once and cache the results: brotli for modern browsers,
+// gzip as a fallback. This cuts the transfer size substantially without
+// touching the file or its Shadow DOM isolation.
+let widgetAssets = null;
+function getWidgetAssets() {
+  // Rebuild when the file changes (picks up edits in development) but cache in
+  // the common case. statSync is cheap relative to brotli.
+  const stat = fs.statSync(WIDGET_PATH);
+  if (widgetAssets && widgetAssets.mtimeMs === stat.mtimeMs && widgetAssets.size === stat.size) {
+    return widgetAssets;
+  }
+  const raw = fs.readFileSync(WIDGET_PATH);
+  const br = zlib.brotliCompressSync(raw, {
+    params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 },
+  });
+  const gzip = zlib.gzipSync(raw, { level: 9 });
+  widgetAssets = { raw, br, gzip, mtimeMs: stat.mtimeMs, size: stat.size };
+  return widgetAssets;
+}
+
+function serveWidget(req, res) {
+  let assets;
+  try {
+    assets = getWidgetAssets();
+  } catch (err) {
+    sendText(res, 404, 'widget.js not found');
+    return;
+  }
+
+  // A cheap validator built from mtime + size: the file is rebuilt whenever
+  // either changes, so the tag is stable across requests and only moves when
+  // the content does. A repeat visit with the same tag costs a 304 and no body,
+  // which is the single biggest payload win for an embeddable script.
+  const etag = `"${assets.mtimeMs.toString(36)}-${assets.size.toString(36)}"`;
+  if (req.headers['if-none-match'] === etag) {
+    res.writeHead(304, {
+      ETag: etag,
+      'Cache-Control': 'no-cache',
+      Vary: 'Accept-Encoding',
+    });
+    res.end();
+    return;
+  }
+
+  const accept = String(req.headers['accept-encoding'] || '').toLowerCase();
+  let body = assets.raw;
+  let encoding = '';
+  if (accept.includes('br')) {
+    body = assets.br;
+    encoding = 'br';
+  } else if (accept.includes('gzip')) {
+    body = assets.gzip;
+    encoding = 'gzip';
+  }
+
+  applyCors(res);
+  const headers = {
+    'Content-Type': MIME['.js'],
+    'Content-Length': body.length,
+    'Cache-Control': 'no-cache',
+    ETag: etag,
+    Vary: 'Accept-Encoding',
+  };
+  if (encoding) headers['Content-Encoding'] = encoding;
+  res.writeHead(200, headers);
+  res.end(body);
+}
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const { pathname } = url;
+
+  // Request counters + latency. `finish` and `close` both fire in some cases
+  // (aborts), so record once.
+  const reqRoute = routeKey(req.method, pathname);
+  const reqStart = process.hrtime.bigint();
+  metrics.requests.total += 1;
+  metrics.requests.byRoute[reqRoute] = (metrics.requests.byRoute[reqRoute] || 0) + 1;
+  metrics.requests.byMethod[req.method] = (metrics.requests.byMethod[req.method] || 0) + 1;
+  let recorded = false;
+  const recordReq = () => {
+    if (recorded) return;
+    recorded = true;
+    const ms = Number(process.hrtime.bigint() - reqStart) / 1e6;
+    recordLatency(reqRoute, ms, res.statusCode);
+    recordBucket(res.statusCode);
+    recordTrace({
+      id: requestId,
+      ts: new Date().toISOString(),
+      route: reqRoute,
+      method: req.method,
+      status: res.statusCode,
+      ms: Math.round(ms * 10) / 10,
+    });
+  };
+  res.on('finish', recordReq);
+  res.on('close', recordReq);
+
+  // Decide the CORS origin once, before any handler can write a header.
+  // No Origin header at all is a non-browser client, where CORS does not apply.
+  const requestedOrigin = req.headers.origin;
+
+  // Per-request id: returned as X-Request-Id and carried into the trace and the
+  // chat/feedback logs, so one line in a log shipper can be tied to one request.
+  const requestId = randomUUID();
+  res.requestId = requestId;
+  res.setHeader('X-Request-Id', requestId);
+  let originAllowed = true;
+  if (requestedOrigin) {
+    originAllowed = isOriginAllowed(requestedOrigin, ALLOWED_ORIGINS);
+    if (originAllowed) metrics.origins.allowed += 1;
+    res.corsOrigin = originAllowed ? requestedOrigin : null;
+  } else {
+    res.corsOrigin = '*';
+  }
+
+  if (pathname.startsWith('/api/') && !originAllowed) {
+    metrics.origins.blocked += 1;
+    log('warn', 'origin.blocked', {
+      origin: requestedOrigin,
+      method: req.method,
+      path: pathname,
+      ip: clientIp(req),
+    });
+    if (req.method === 'OPTIONS') {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
+    sendJson(res, 403, { error: 'origin not allowed' });
+    return;
+  }
+
+  if (req.method === 'OPTIONS') {
+    applyCors(res, res.corsOrigin);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/chat') {
+    handleChat(req, res);
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/suggest') {
+    handleSuggest(req, res);
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/feedback') {
+    handleFeedback(req, res);
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/widget.js') {
+    serveWidget(req, res);
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/health') {
+    handleHealth(res);
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/metrics') {
+    handleMetrics(res);
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/admin/analytics') {
+    handleAdminAnalytics(req, res, url);
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/admin/trace') {
+    handleAdminTrace(req, res, url);
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/admin/settings') {
+    handleAdminSettings(req, res, url);
+    return;
+  }
+
+  if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
+    sendText(
+      res,
+      200,
+      'Backend is running.\n\n' +
+        '  GET  /health     config summary\n' +
+        '  GET  /metrics    request/latency/model/feedback counters\n' +
+        '  GET  /admin/analytics  local-only observability dashboard\n' +
+        '  GET  /admin/settings   local-only configuration summary\n' +
+        '  GET  /widget.js  the embeddable widget\n' +
+        '  POST /api/chat   chat endpoint (SSE when Accept: text/event-stream)\n' +
+        '  POST /api/suggest   starter questions\n' +
+        '  POST /api/feedback  answer feedback\n\n' +
+        'The demo pages are served separately by demo-server.js on port 8080.\n',
+    );
+    return;
+  }
+
+  sendText(res, 404, `Not found: ${pathname}`);
+});
+
+// Load the response cache before serving, then start listening.
+loadCache();
+
+// Only start listening once every route is registered above.
+server.listen(PORT, HOST, () => {
+  const mode = hasKey() ? `AI mode (models: ${MODELS.join(', ')})` : 'FALLBACK mode (no GEMINI_API_KEY set)';
+  console.log(`[server] listening on http://${HOST}:${PORT}`);
+  console.log(`[server] widget:  <script src="http://${HOST}:${PORT}/widget.js"></script>`);
+  console.log(`[server] mode:    ${mode}`);
+  console.log(`[server] limits:  ${RATE_LIMIT} req / ${RATE_WINDOW_MS / 1000}s per IP`);
+  console.log(`[server] origins: ${describeAllowedOrigins(ALLOWED_ORIGINS)}`);
+  if (ALLOWED_ORIGINS.allowAll) {
+    console.warn('[server] ALLOWED_ORIGINS is unset: every origin may call /api/*. Set it in production.');
+  }
+  if (!envInfo.found) console.warn(`[server] no .env found at ${path.join(ROOT, '.env')}`);
+  else console.log(`[server] .env loaded (${envInfo.keys.join(', ')})`);
+  if (!hasKey()) console.warn('[server] set GEMINI_API_KEY in .env for real AI answers');
+});
+
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, () => {
+    console.log(`\n[server] ${signal} received, shutting down`);
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2_000).unref();
+  });
+}
+
+module.exports = server;

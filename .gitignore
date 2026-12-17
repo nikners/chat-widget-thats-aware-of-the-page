@@ -1,0 +1,28 @@
+# Dependencies: none. This project deliberately has zero runtime dependencies.
+#
+# If you do add any, install them with:
+#   npm install
+#
+# The lockfile and node_modules are ignored because there is nothing to install.
+
+# Secrets. *.env is broad (covers .env, .env.local, secrets.env), so the
+# template must be re-included afterwards for the negation to take effect.
+.env
+*.env
+!.env.example
+!.env.*.example
+
+# Logs
+*.log
+
+# Local feedback submissions written by /api/feedback
+data/
+
+# Test screenshots
+screenshot-*.png
+
+# OS noise
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
