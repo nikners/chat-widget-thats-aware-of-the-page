@@ -9,7 +9,9 @@
     "demo": "node demo-server.js",
     "dev": "node server.js",
     "test": "node test-units.js && node test-gemini.js && node test-analytics-units.js && node test-analytics-integration.js",
-    "test:dashboard": "python test-dashboard.py"
+    "test:dashboard": "python test-dashboard.py",
+    "test:auth": "node test-accounts-units.js && node test-auth-integration.js",
+    "test:dashboard:customer": "python test-dashboard-customer.py"
   },
   "engines": {
     "node": ">=18"

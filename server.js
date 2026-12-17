@@ -50,6 +50,7 @@ const {
 const { askGemini, streamGemini, hasKey, MODEL, MODELS } = require('./lib/gemini');
 const analytics = require('./lib/analytics-store');
 const dashboard = require('./lib/dashboard');
+const accounts = require('./lib/accounts-store');
 
 // Load .env before anything reads process.env.
 const envInfo = loadEnv(__dirname);
@@ -120,6 +121,22 @@ const DASHBOARD_COOKIE = 'dash_session';
 const DASHBOARD_SESSION_TTL_MS = num(process.env.DASHBOARD_SESSION_TTL_MS, 8 * 60 * 60 * 1000);
 const DASHBOARD_COOKIE_SECURE = /^(1|true|yes|on)$/i.test(String(process.env.DASHBOARD_COOKIE_SECURE || ''));
 const dashboardSessions = new Map(); // token -> { admin, widgetId, expires }
+
+// Customer accounts + fake paywall. Scrypt password hashes, HttpOnly SameSite=Strict
+// sessions with per-session CSRF, rate-limited auth, demo subscriptions, and
+// entitlement gating for customer dashboard access and live customer embeds.
+// NOTE on cookie path: the scope suggested Path=/auth, but the customer session
+// must also be readable by /api/me, /api/checkout, /api/subscription and
+// /dashboard/api/* for the dashboard and checkout to work. We therefore default
+// AUTH_COOKIE_PATH to '/' (overridable) while keeping HttpOnly + SameSite=Strict
+// + TTL + Secure opt-in and CSRF/origin checks.
+const ACCOUNTS_PATHS = accounts.defaultPaths();
+const AUTH_SESSION_TTL_MS = num(process.env.AUTH_SESSION_TTL_MS, 8 * 60 * 60 * 1000);
+const AUTH_COOKIE_NAME = 'app_session';
+const AUTH_COOKIE_PATH = process.env.AUTH_COOKIE_PATH || '/';
+const AUTH_COOKIE_SECURE = /^(1|true|yes|on)$/i.test(String(process.env.AUTH_COOKIE_SECURE || ''));
+const authLimiter = new RateLimiter(num(process.env.AUTH_RATE_LIMIT, 10), num(process.env.AUTH_RATE_WINDOW_MS, 15 * 60 * 1000));
+const authSessions = new Map(); // token -> { userId, csrf, expires }
 // One-minute request buckets for the dashboard sparkline (last 30 minutes).
 const BUCKET_MS = 60_000;
 const BUCKET_COUNT = 30;
@@ -235,6 +252,17 @@ function routeKey(method, pathname) {
   if (pathname === '/dashboard/api/widgets' && method === 'GET') return 'GET /dashboard/api/widgets';
   if (pathname.startsWith('/dashboard/api/widgets/') && pathname.endsWith('/summary') && method === 'GET') return 'GET /dashboard/api/widgets/:id/summary';
   if (pathname.endsWith('/embed-key/rotate') && method === 'POST') return 'POST /dashboard/api/widgets/:id/embed-key/rotate';
+  if (pathname === '/marketing' && method === 'GET') return 'GET /marketing';
+  if (pathname === '/auth/signup' && method === 'POST') return 'POST /auth/signup';
+  if (pathname === '/auth/login' && method === 'POST') return 'POST /auth/login';
+  if (pathname === '/auth/logout' && method === 'POST') return 'POST /auth/logout';
+  if (pathname === '/api/me' && method === 'GET') return 'GET /api/me';
+  if (pathname === '/api/checkout' && method === 'POST') return 'POST /api/checkout';
+  if (pathname === '/api/subscription' && method === 'GET') return 'GET /api/subscription';
+  if (pathname === '/api/subscription/cancel' && method === 'POST') return 'POST /api/subscription/cancel';
+  if (pathname === '/api/subscription/resume' && method === 'POST') return 'POST /api/subscription/resume';
+  if (pathname === '/api/subscription/payment-method' && method === 'POST') return 'POST /api/subscription/payment-method';
+  if (pathname === '/api/widgets' && method === 'POST') return 'POST /api/widgets';
   if ((pathname === '/' || pathname === '/index.html') && method === 'GET') return 'GET /';
   return 'other';
 }
@@ -913,7 +941,7 @@ async function handleChat(req, res) {
   // never reach the model or the event log.
   const attribution = resolveAttribution(parsed, req, { requireWidget: true });
   if (attribution.ok === false) {
-    sendJson(res, attribution.status, { error: attribution.error || attribution.reason });
+    sendJson(res, attribution.status, { error: attribution.error || attribution.reason, blocked: !!attribution.blocked, reason: attribution.reason });
     return;
   }
   const analyticsAttribution = {
@@ -1048,7 +1076,7 @@ async function handleSuggest(req, res) {
 
   const attribution = resolveAttribution(parsed, req, { requireWidget: true });
   if (attribution.ok === false) {
-    sendJson(res, attribution.status, { error: attribution.error || attribution.reason });
+    sendJson(res, attribution.status, { error: attribution.error || attribution.reason, blocked: !!attribution.blocked, reason: attribution.reason });
     return;
   }
   const started = Date.now();
@@ -1182,7 +1210,7 @@ async function handleFeedback(req, res) {
   const started = Date.now();
   const attribution = resolveAttribution(parsed, req, { requireWidget: true });
   if (attribution.ok === false) {
-    sendJson(res, attribution.status, { error: attribution.error || attribution.reason });
+    sendJson(res, attribution.status, { error: attribution.error || attribution.reason, blocked: !!attribution.blocked, reason: attribution.reason });
     return;
   }
   trackEvent(res, {
@@ -1286,6 +1314,15 @@ function resolveAttribution(body, req, { requireWidget } = {}) {
     origin: req.headers.origin,
   });
   if (!result.ok) return result;
+  // Live customer embeds (widgets owned by a signed-in customer) require an
+  // active/trialing entitlement. Admin/platform-created widgets (no
+  // ownerUserId) remain ungated so existing behavior/tests pass.
+  if (ANALYTICS_MODE === 'live' && result.widget.ownerUserId) {
+    const ent = accounts.getEntitlement(accounts.latestSubscription(result.widget.ownerUserId));
+    if (!ent.entitled) {
+      return { ok: false, status: 402, error: 'active subscription required', blocked: true, reason: ent.reason };
+    }
+  }
   return { ok: true, widget: result.widget, unattributed: false };
 }
 
@@ -1448,6 +1485,7 @@ function sanitizeWidget(widget) {
     allowedOrigins: widget.allowedOrigins,
     owner: widget.owner,
     status: widget.status,
+    ownerUserId: widget.ownerUserId || null,
     createdAt: widget.createdAt,
     updatedAt: widget.updatedAt,
   };
@@ -1579,9 +1617,9 @@ async function handleDashboardPage(req, res) {
     sendJson(res, 404, { error: 'analytics is not enabled on this server' });
     return;
   }
-  const identity = sessionIdentity(req);
+  const actor = dashboardActor(req);
   res.setHeader('Cache-Control', 'no-store');
-  if (!identity) {
+  if (!actor) {
     // 401 with the login page: the route is gated, the login form is the body.
     res.writeHead(401, {
       'Content-Type': 'text/html; charset=utf-8',
@@ -1626,19 +1664,35 @@ async function handleDashboardSession(req, res, url) {
 }
 
 function handleDashboardMe(req, res) {
-  const identity = requireDashboardSession(req, res);
-  if (!identity) return;
-  sendJson(res, 200, { ok: true, role: identity.admin ? 'admin' : 'owner', widgetId: identity.widgetId });
+  const actor = dashboardActor(req);
+  if (!actor) { sendJson(res, 401, { error: 'authentication required' }); return; }
+  if (actor.kind === 'customer') {
+    const ent = accounts.entitlementResponse(actor.userId);
+    const user = accounts.findUserById(actor.userId);
+    sendJson(res, 200, {
+      ok: true,
+      role: 'customer',
+      userId: actor.userId,
+      email: user ? user.email : null,
+      csrf: actor.csrf,
+      entitled: ent.entitled,
+      reason: ent.reason,
+      subscription: ent.subscription,
+      renewUrl: ent.renewUrl,
+    });
+    return;
+  }
+  sendJson(res, 200, { ok: true, role: actor.admin ? 'admin' : 'owner', widgetId: actor.widgetId });
 }
 
 function handleDashboardWidgets(req, res) {
-  const identity = requireDashboardSession(req, res);
-  if (!identity) return;
+  const actor = dashboardActor(req);
+  if (!actor) { sendJson(res, 401, { error: 'authentication required' }); return; }
   const widgets = analytics.latestWidgets(analytics.readJsonl(ANALYTICS_PATHS.widgetsFile));
-  const scoped = identity.admin
-    ? widgets
-    : widgets.filter((w) => w.id === identity.widgetId);
-  if (!identity.admin && scoped.length === 0) {
+  const scoped = actor.kind === 'customer'
+    ? widgets.filter((w) => w.ownerUserId === actor.userId)
+    : (actor.admin ? widgets : widgets.filter((w) => w.id === actor.widgetId));
+  if (actor.kind !== 'customer' && !actor.admin && scoped.length === 0) {
     sendJson(res, 403, { error: 'not authorized for this widget' });
     return;
   }
@@ -1646,8 +1700,8 @@ function handleDashboardWidgets(req, res) {
 }
 
 function handleDashboardSummary(req, res, url, widgetId) {
-  const identity = requireDashboardSession(req, res);
-  if (!identity) return;
+  const actor = dashboardActor(req);
+  if (!actor) { sendJson(res, 401, { error: 'authentication required' }); return; }
   if (!analytics.isValidWidgetId(widgetId)) {
     sendJson(res, 404, { error: 'unknown widget' });
     return;
@@ -1657,7 +1711,22 @@ function handleDashboardSummary(req, res, url, widgetId) {
     sendJson(res, 404, { error: 'unknown widget' });
     return;
   }
-  if (!identity.admin && identity.widgetId !== widgetId) {
+  if (actor.kind === 'customer') {
+    if (widget.ownerUserId !== actor.userId) {
+      sendJson(res, 403, { error: 'not authorized for this widget' });
+      return;
+    }
+    const ent = accounts.getEntitlement(accounts.latestSubscription(actor.userId));
+    if (!ent.entitled) {
+      sendJson(res, 402, {
+        blocked: true,
+        reason: ent.reason,
+        subscription: accounts.publicSubscription(ent.subscription),
+        renewUrl: '/dashboard/analytics',
+      });
+      return;
+    }
+  } else if (!actor.admin && actor.widgetId !== widgetId) {
     sendJson(res, 403, { error: 'not authorized for this widget' });
     return;
   }
@@ -1671,37 +1740,344 @@ function handleDashboardSummary(req, res, url, widgetId) {
   sendJson(res, 200, analytics.computeSummary(events, widgetId, { from: range.from, to: range.to }));
 }
 
-async function handleRotateEmbedKey(req, res, url, widgetId) {
-  const identity = requireDashboardSession(req, res);
-  if (!identity) return;
-  if (!isSameOrigin(req)) { sendJson(res, 403, { error: 'cross-origin request blocked' }); return; }
-  if (!analytics.isValidWidgetId(widgetId)) {
-    sendJson(res, 404, { error: 'unknown widget' });
-    return;
-  }
+async function performRotate(widgetId) {
+  if (!analytics.isValidWidgetId(widgetId)) return { error: 'unknown widget' };
   const allRows = analytics.readJsonl(ANALYTICS_PATHS.widgetsFile);
   const widget = analytics.latestWidget(allRows, widgetId);
-  if (!widget) {
-    sendJson(res, 404, { error: 'unknown widget' });
-    return;
-  }
-  if (!identity.admin && identity.widgetId !== widgetId) {
-    sendJson(res, 403, { error: 'not authorized for this widget' });
-    return;
-  }
+  if (!widget) return { error: 'unknown widget' };
   const rotated = analytics.rotateEmbedKey(widget);
-  if (rotated.error) {
-    sendJson(res, 400, { error: rotated.error });
-    return;
-  }
-  // Rewrite the widget row with the new hash; last-row-wins keeps the log
-  // consistent, and old snippets stop verifying immediately.
+  if (rotated.error) return { error: rotated.error };
   const latest = analytics.latestWidgets(allRows);
   const replaced = latest.map((w) => (w.id === widgetId ? rotated.widget : w));
   await analytics.writeJsonl(ANALYTICS_PATHS.widgetsFile, replaced);
   analyticsWidgets = analytics.latestWidgets(analytics.readJsonl(ANALYTICS_PATHS.widgetsFile));
-  // Return the new key exactly once. Never return owner tokens or secrets.
-  sendJson(res, 200, { ok: true, embedKey: rotated.embedKey, widget: sanitizeWidget(rotated.widget) });
+  return { embedKey: rotated.embedKey, widget: rotated.widget };
+}
+
+async function handleRotateEmbedKey(req, res, url, widgetId) {
+  const actor = dashboardActor(req);
+  if (!actor) { sendJson(res, 401, { error: 'authentication required' }); return; }
+  if (actor.kind === 'customer') {
+    if (!isSameOrigin(req)) { sendJson(res, 403, { error: 'cross-origin request blocked' }); return; }
+    const csrf = req.headers['x-csrf-token'];
+    const entry = getAuthSession(req);
+    if (!entry || !csrf || !admin.safeEqual(String(csrf), entry.csrf)) {
+      sendJson(res, 403, { error: 'csrf token invalid' });
+      return;
+    }
+    const widget = analytics.latestWidget(analytics.readJsonl(ANALYTICS_PATHS.widgetsFile), widgetId);
+    if (!widget) { sendJson(res, 404, { error: 'unknown widget' }); return; }
+    if (widget.ownerUserId !== actor.userId) {
+      sendJson(res, 403, { error: 'not authorized for this widget' });
+      return;
+    }
+  } else if (!actor.admin && actor.widgetId !== widgetId) {
+    sendJson(res, 403, { error: 'not authorized for this widget' });
+    return;
+  }
+  const result = await performRotate(widgetId);
+  if (result.error) {
+    sendJson(res, 404, { error: result.error });
+    return;
+  }
+  sendJson(res, 200, { ok: true, embedKey: result.embedKey, widget: sanitizeWidget(result.widget) });
+}
+
+/* ------------------------------------------------------------------ */
+/* Customer accounts: scrypt passwords, HttpOnly/Strict sessions with  */
+/* per-session CSRF, rate-limited auth, demo checkout, entitlements,   */
+/* and subscription management. All customer writes are login + CSRF + */
+/* origin gated. Legacy admin/owner dashboard tokens keep working.     */
+/* ------------------------------------------------------------------ */
+
+function setAuthCookie(res, token) {
+  const parts = [
+    `${AUTH_COOKIE_NAME}=${token}`,
+    'HttpOnly',
+    'SameSite=Strict',
+    `Path=${AUTH_COOKIE_PATH}`,
+    `Max-Age=${Math.floor(AUTH_SESSION_TTL_MS / 1000)}`,
+  ];
+  if (AUTH_COOKIE_SECURE) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearAuthCookie(res) {
+  const parts = [`${AUTH_COOKIE_NAME}=`, 'HttpOnly', 'SameSite=Strict', `Path=${AUTH_COOKIE_PATH}`, 'Max-Age=0'];
+  if (AUTH_COOKIE_SECURE) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function getAuthSession(req) {
+  const token = readCookie(req, AUTH_COOKIE_NAME);
+  if (!token) return null;
+  const entry = authSessions.get(token);
+  if (!entry) return null;
+  if (entry.expires < Date.now()) {
+    authSessions.delete(token);
+    return null;
+  }
+  return entry;
+}
+
+function createAuthSession(userId) {
+  const token = randomBytes(32).toString('hex');
+  const csrf = randomBytes(32).toString('hex');
+  authSessions.set(token, { userId, csrf, expires: Date.now() + AUTH_SESSION_TTL_MS });
+  return { token, csrf };
+}
+
+function destroyAuthSession(req) {
+  const token = readCookie(req, AUTH_COOKIE_NAME);
+  if (token) authSessions.delete(token);
+}
+
+/**
+ * Customer gate. Returns {userId, csrf} or sends 401/403. CSRF is required on
+ * state-changing requests; Origin/Sec-Fetch-Site is checked for all non-GET.
+ */
+function requireCustomer(req, res) {
+  const entry = getAuthSession(req);
+  if (!entry) {
+    sendJson(res, 401, { error: 'authentication required' });
+    return null;
+  }
+  if (req.method !== 'GET') {
+    if (!isSameOrigin(req)) {
+      sendJson(res, 403, { error: 'cross-origin request blocked' });
+      return null;
+    }
+    const csrf = req.headers['x-csrf-token'];
+    if (!csrf || !admin.safeEqual(String(csrf), entry.csrf)) {
+      sendJson(res, 403, { error: 'csrf token invalid' });
+      return null;
+    }
+  }
+  return { userId: entry.userId, csrf: entry.csrf };
+}
+
+/** Resolve the dashboard actor: a customer session (preferred) or the legacy
+ *  admin/owner token session. Returns null when unauthenticated. */
+function dashboardActor(req) {
+  const entry = getAuthSession(req);
+  if (entry) return { kind: 'customer', userId: entry.userId, csrf: entry.csrf };
+  const legacy = sessionIdentity(req);
+  if (legacy) return { kind: 'legacy', admin: legacy.admin, widgetId: legacy.widgetId };
+  return null;
+}
+
+function renderMarketingHtml() {
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>widget-aware-analytics</title>
+<style>
+  :root { color-scheme: dark; --bg:#050806; --panel:#070c09; --frame:#2C5A3F; --title:#3DDC84; --text:#D8F5E1; --muted:#8FB59B; --shadow:#14301F; }
+  * { box-sizing:border-box; border-radius:0; }
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px;
+    background:var(--bg); color:var(--text);
+    font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:15px; line-height:1.5; }
+  .card { max-width:560px; width:100%; background:var(--panel); border:1px solid var(--frame);
+    box-shadow:5px 5px 0 var(--shadow); padding:28px; }
+  h1 { margin:0 0 4px; color:var(--title); font-size:22px; }
+  .prompt { color:var(--title); font-weight:700; }
+  p { color:var(--muted); }
+  ul { color:var(--text); padding-left:20px; }
+  .cta { display:inline-flex; align-items:center; justify-content:center; min-height:44px; padding:0 18px;
+    margin-top:12px; background:var(--title); color:#04120a; font-weight:700; text-decoration:none; border:1px solid var(--title); }
+  .cta:hover { background:#6bf5a4; }
+  :focus-visible { outline:2px solid var(--title); outline-offset:2px; }
+  .demo { color:var(--title); font-size:13px; border:1px dashed var(--frame); padding:10px 12px; margin-top:16px; }
+</style></head><body>
+  <main class="card">
+    <div class="prompt">$ widget-aware-analytics_</div>
+    <h1>Page-aware chat, with a dashboard</h1>
+    <p>Ask questions about the page you're on. Every chat can be attributed to a widget and reviewed in a scoped analytics dashboard.</p>
+    <ul>
+      <li>Highlight-to-ask and a live co-browsing pointer</li>
+      <li>Generated cards and structure-aware starter questions</li>
+      <li>Per-widget summaries with hashed pages</li>
+    </ul>
+    <a class="cta" href="/dashboard/analytics">[ Enterprise — try it ]</a>
+    <p class="demo">Demo: customer accounts and checkout on this site are simulated. No real charge is made and no card is processed.</p>
+  </main>
+</body></html>`;
+}
+
+function handleMarketing(req, res) {
+  if (req.method !== 'GET') { sendJson(res, 405, { error: 'method not allowed' }); return; }
+  sendText(res, 200, renderMarketingHtml(), 'text/html; charset=utf-8');
+}
+
+async function handleAuthSignup(req, res) {
+  if (!isSameOrigin(req)) { sendJson(res, 403, { error: 'cross-origin request blocked' }); return; }
+  if (!authLimiter.check(clientIp(req)).allowed) {
+    rejectRateLimited(res, clientIp(req), 900, '/auth/signup');
+    return;
+  }
+  let parsed;
+  try {
+    const raw = await readBody(req, BODY_LIMIT);
+    parsed = raw.trim() ? JSON.parse(raw) : {};
+  } catch (err) { sendJson(res, err.status === 413 ? 413 : 400, { error: 'invalid JSON body' }); return; }
+  const result = accounts.createUser({ email: parsed && parsed.email, password: parsed && parsed.password });
+  if (result.error === 'duplicate_email') { sendJson(res, 409, { error: 'email_unavailable' }); return; }
+  if (result.error) { sendJson(res, 400, { error: result.error }); return; }
+  const { token, csrf } = createAuthSession(result.user.id);
+  setAuthCookie(res, token);
+  sendJson(res, 201, { ok: true, user: { id: result.user.id, email: result.user.email }, csrf });
+}
+
+async function handleAuthLogin(req, res) {
+  if (!isSameOrigin(req)) { sendJson(res, 403, { error: 'cross-origin request blocked' }); return; }
+  if (!authLimiter.check(clientIp(req)).allowed) {
+    rejectRateLimited(res, clientIp(req), 900, '/auth/login');
+    return;
+  }
+  let parsed;
+  try {
+    const raw = await readBody(req, BODY_LIMIT);
+    parsed = raw.trim() ? JSON.parse(raw) : {};
+  } catch (err) { sendJson(res, err.status === 413 ? 413 : 400, { error: 'invalid JSON body' }); return; }
+  const result = accounts.authenticate(parsed && parsed.email, parsed && parsed.password);
+  if (!result.ok) { sendJson(res, 401, { error: 'invalid credentials' }); return; }
+  // Rotate the session token on login.
+  const existing = readCookie(req, AUTH_COOKIE_NAME);
+  if (existing) authSessions.delete(existing);
+  const { token, csrf } = createAuthSession(result.user.id);
+  setAuthCookie(res, token);
+  sendJson(res, 200, { ok: true, user: { id: result.user.id, email: result.user.email }, csrf });
+}
+
+function handleAuthLogout(req, res) {
+  const session = requireCustomer(req, res);
+  if (!session) return;
+  destroyAuthSession(req);
+  clearAuthCookie(res);
+  sendJson(res, 200, { ok: true });
+}
+
+function handleApiMe(req, res) {
+  if (req.method !== 'GET') { sendJson(res, 405, { error: 'method not allowed' }); return; }
+  const entry = getAuthSession(req);
+  if (!entry) { sendJson(res, 401, { error: 'authentication required' }); return; }
+  const ent = accounts.entitlementResponse(entry.userId);
+  sendJson(res, 200, {
+    ok: true,
+    user: (accounts.findUserById(entry.userId) || { id: entry.userId }).email
+      ? { id: entry.userId, email: accounts.findUserById(entry.userId).email }
+      : { id: entry.userId },
+    csrf: entry.csrf,
+    entitled: ent.entitled,
+    reason: ent.reason,
+    subscription: ent.subscription,
+    renewUrl: ent.renewUrl,
+  });
+}
+
+async function handleCheckout(req, res) {
+  const customer = requireCustomer(req, res);
+  if (!customer) return;
+  let parsed;
+  try {
+    const raw = await readBody(req, BODY_LIMIT);
+    parsed = raw.trim() ? JSON.parse(raw) : {};
+  } catch (err) { sendJson(res, err.status === 413 ? 413 : 400, { error: 'invalid JSON body' }); return; }
+  if (parsed && parsed.plan && parsed.plan !== accounts.PLAN) {
+    sendJson(res, 400, { error: 'unknown plan' });
+    return;
+  }
+  const existing = accounts.latestSubscription(customer.userId);
+  if (accounts.getEntitlement(existing).entitled && existing) {
+    sendJson(res, 200, {
+      ok: true, demo: true, subscription: accounts.publicSubscription(existing),
+      entitlement: accounts.entitlementResponse(customer.userId),
+      banner: 'Demo checkout — no real charge',
+    });
+    return;
+  }
+  const { subscription } = accounts.createSubscription(customer.userId);
+  sendJson(res, 201, {
+    ok: true, demo: true,
+    subscription: accounts.publicSubscription(subscription),
+    entitlement: accounts.entitlementResponse(customer.userId),
+    banner: 'Demo checkout — no real charge',
+  });
+}
+
+function handleSubscriptionGet(req, res) {
+  if (req.method !== 'GET') { sendJson(res, 405, { error: 'method not allowed' }); return; }
+  const customer = requireCustomer(req, res);
+  if (!customer) return;
+  const sub = accounts.latestSubscription(customer.userId);
+  sendJson(res, 200, {
+    ok: true,
+    subscription: accounts.publicSubscription(sub),
+    entitlement: accounts.entitlementResponse(customer.userId),
+  });
+}
+
+function handleSubscriptionCancel(req, res) {
+  const customer = requireCustomer(req, res);
+  if (!customer) return;
+  const sub = accounts.latestSubscription(customer.userId);
+  if (!sub) { sendJson(res, 404, { error: 'no_subscription' }); return; }
+  const updated = accounts.updateSubscription(sub.id, (s) => ({ ...s, cancelAtPeriodEnd: true }));
+  if (updated.error) { sendJson(res, 404, { error: 'not_found' }); return; }
+  sendJson(res, 200, { ok: true, subscription: accounts.publicSubscription(updated.subscription), entitlement: accounts.entitlementResponse(customer.userId) });
+}
+
+function handleSubscriptionResume(req, res) {
+  const customer = requireCustomer(req, res);
+  if (!customer) return;
+  const sub = accounts.latestSubscription(customer.userId);
+  if (!sub) { sendJson(res, 404, { error: 'no_subscription' }); return; }
+  const updated = accounts.updateSubscription(sub.id, (s) => ({ ...s, cancelAtPeriodEnd: false }));
+  if (updated.error) { sendJson(res, 404, { error: 'not_found' }); return; }
+  sendJson(res, 200, { ok: true, subscription: accounts.publicSubscription(updated.subscription), entitlement: accounts.entitlementResponse(customer.userId) });
+}
+
+async function handleSubscriptionPaymentMethod(req, res) {
+  const customer = requireCustomer(req, res);
+  if (!customer) return;
+  let parsed;
+  try {
+    const raw = await readBody(req, BODY_LIMIT);
+    parsed = raw.trim() ? JSON.parse(raw) : {};
+  } catch (err) { sendJson(res, err.status === 413 ? 413 : 400, { error: 'invalid JSON body' }); return; }
+  const sub = accounts.latestSubscription(customer.userId);
+  if (!sub) { sendJson(res, 404, { error: 'no_subscription' }); return; }
+  const label = parsed && typeof parsed.label === 'string' && parsed.label.trim() ? parsed.label.trim().slice(0, 60) : 'Demo card';
+  const updated = accounts.updateSubscription(sub.id, (s) => ({
+    ...s,
+    paymentMethod: { provider: 'demo', label, token: 'demo_' + randomBytes(8).toString('hex') },
+  }));
+  if (updated.error) { sendJson(res, 404, { error: 'not_found' }); return; }
+  sendJson(res, 200, { ok: true, subscription: accounts.publicSubscription(updated.subscription), entitlement: accounts.entitlementResponse(customer.userId) });
+}
+
+async function handleCustomerCreateWidget(req, res) {
+  const customer = requireCustomer(req, res);
+  if (!customer) return;
+  let parsed;
+  try {
+    const raw = await readBody(req, BODY_LIMIT);
+    parsed = raw.trim() ? JSON.parse(raw) : {};
+  } catch (err) { sendJson(res, err.status === 413 ? 413 : 400, { error: 'invalid JSON body' }); return; }
+  const created = analytics.createWidget(
+    {
+      name: parsed && parsed.name,
+      allowedOrigins: parsed && parsed.allowedOrigins,
+      owner: { id: customer.userId, type: 'user' },
+    },
+    { ownerUserId: customer.userId }
+  );
+  if (created.error) { sendJson(res, 400, { error: created.error }); return; }
+  await analytics.appendJsonl(ANALYTICS_PATHS.widgetsFile, created.widget);
+  analyticsWidgets = analytics.latestWidgets(analytics.readJsonl(ANALYTICS_PATHS.widgetsFile));
+  log('info', 'analytics.widget_created', { widgetId: created.widget.id, ownerUserId: customer.userId });
+  sendJson(res, 201, { ok: true, widget: sanitizeWidget(created.widget), embedKey: created.embedKey });
 }
 
 function adminAccess(req, url) {
@@ -2001,6 +2377,22 @@ const server = http.createServer((req, res) => {
     handleRotateEmbedKey(req, res, url, decodeURIComponent(rotateMatch[1]));
     return;
   }
+
+  // Customer accounts, fake checkout, entitlements, subscription management.
+  if (pathname === '/marketing' && req.method === 'GET') {
+    handleMarketing(req, res);
+    return;
+  }
+  if (pathname === '/auth/signup' && req.method === 'POST') { handleAuthSignup(req, res); return; }
+  if (pathname === '/auth/login' && req.method === 'POST') { handleAuthLogin(req, res); return; }
+  if (pathname === '/auth/logout' && req.method === 'POST') { handleAuthLogout(req, res); return; }
+  if (pathname === '/api/me' && req.method === 'GET') { handleApiMe(req, res); return; }
+  if (pathname === '/api/checkout' && req.method === 'POST') { handleCheckout(req, res); return; }
+  if (pathname === '/api/subscription' && req.method === 'GET') { handleSubscriptionGet(req, res); return; }
+  if (pathname === '/api/subscription/cancel' && req.method === 'POST') { handleSubscriptionCancel(req, res); return; }
+  if (pathname === '/api/subscription/resume' && req.method === 'POST') { handleSubscriptionResume(req, res); return; }
+  if (pathname === '/api/subscription/payment-method' && req.method === 'POST') { handleSubscriptionPaymentMethod(req, res); return; }
+  if (pathname === '/api/widgets' && req.method === 'POST') { handleCustomerCreateWidget(req, res); return; }
 
   if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
     sendText(
