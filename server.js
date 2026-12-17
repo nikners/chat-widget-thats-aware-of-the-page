@@ -49,6 +49,7 @@ const {
 } = require('./lib/prompt');
 const { askGemini, streamGemini, hasKey, MODEL, MODELS } = require('./lib/gemini');
 const analytics = require('./lib/analytics-store');
+const dashboard = require('./lib/dashboard');
 
 // Load .env before anything reads process.env.
 const envInfo = loadEnv(__dirname);
@@ -110,6 +111,15 @@ const ANALYTICS_RETENTION_DAYS = num(process.env.ANALYTICS_RETENTION_DAYS, 90);
 const ANALYTICS_HMAC_SECRET =
   process.env.ANALYTICS_HMAC_SECRET || randomBytes(32).toString('hex');
 const WIDGET_ADMIN_TOKEN = (process.env.WIDGET_ADMIN_TOKEN || '').trim();
+
+// Customer dashboard (temporary shared-token access). Sessions are opaque ids
+// stored server-side, handed out in an HttpOnly SameSite=Strict cookie scoped
+// to /dashboard. No signup: the operator pastes an admin token (all widgets)
+// or a widget owner token (that widget only).
+const DASHBOARD_COOKIE = 'dash_session';
+const DASHBOARD_SESSION_TTL_MS = num(process.env.DASHBOARD_SESSION_TTL_MS, 8 * 60 * 60 * 1000);
+const DASHBOARD_COOKIE_SECURE = /^(1|true|yes|on)$/i.test(String(process.env.DASHBOARD_COOKIE_SECURE || ''));
+const dashboardSessions = new Map(); // token -> { admin, widgetId, expires }
 // One-minute request buckets for the dashboard sparkline (last 30 minutes).
 const BUCKET_MS = 60_000;
 const BUCKET_COUNT = 30;
@@ -219,6 +229,12 @@ function routeKey(method, pathname) {
   if (pathname === '/admin/analytics' && method === 'GET') return 'GET /admin/analytics';
   if (pathname === '/admin/trace' && method === 'GET') return 'GET /admin/trace';
   if (pathname === '/admin/settings' && method === 'GET') return 'GET /admin/settings';
+  if (pathname === '/dashboard/analytics' && method === 'GET') return 'GET /dashboard/analytics';
+  if (pathname === '/dashboard/api/session' && (method === 'POST' || method === 'DELETE')) return 'POST/DELETE /dashboard/api/session';
+  if (pathname === '/dashboard/api/me' && method === 'GET') return 'GET /dashboard/api/me';
+  if (pathname === '/dashboard/api/widgets' && method === 'GET') return 'GET /dashboard/api/widgets';
+  if (pathname.startsWith('/dashboard/api/widgets/') && pathname.endsWith('/summary') && method === 'GET') return 'GET /dashboard/api/widgets/:id/summary';
+  if (pathname.endsWith('/embed-key/rotate') && method === 'POST') return 'POST /dashboard/api/widgets/:id/embed-key/rotate';
   if ((pathname === '/' || pathname === '/index.html') && method === 'GET') return 'GET /';
   return 'other';
 }
@@ -1233,7 +1249,9 @@ let analyticsWidgets = [];
 
 function loadAnalyticsWidgets() {
   if (!ANALYTICS_ENABLED) return;
-  analyticsWidgets = analytics.readJsonl(ANALYTICS_PATHS.widgetsFile);
+  // Last-row-wins: embed-key rotation appends a new row, and the latest is
+  // the effective widget. Keeps attribution and dashboards consistent.
+  analyticsWidgets = analytics.latestWidgets(analytics.readJsonl(ANALYTICS_PATHS.widgetsFile));
   // Retention is enforced at startup and by a slow timer; a prune failure is
   // logged but never takes the API down.
   analytics.pruneEvents(ANALYTICS_PATHS.eventsFile, ANALYTICS_RETENTION_DAYS).catch(() => {});
@@ -1433,6 +1451,257 @@ function sanitizeWidget(widget) {
     createdAt: widget.createdAt,
     updatedAt: widget.updatedAt,
   };
+}
+
+/* ------------------------------------------------------------------ */
+/* Customer dashboard: session auth, widget list, scoped summary,      */
+/* embed-key rotation. Temporary shared-token access (no signup).      */
+/*                                                                     */
+/* Sessions are opaque ids kept server-side, handed out in an HttpOnly */
+/* SameSite=Strict cookie scoped to /dashboard. Login accepts either   */
+/* the admin token (all widgets) or any widget owner token (that      */
+/* widget only). State-changing routes additionally check Origin /     */
+/* Sec-Fetch-Site to block cross-site requests (defence in depth       */
+/* alongside SameSite=Strict). Owner tokens never leave the server.    */
+/* ------------------------------------------------------------------ */
+
+function readCookie(req, name) {
+  const header = req.headers.cookie;
+  if (!header) return null;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    if (part.slice(0, idx).trim() === name) {
+      const raw = part.slice(idx + 1).trim();
+      try { return decodeURIComponent(raw); } catch { return raw; }
+    }
+  }
+  return null;
+}
+
+function requestOrigin(req) {
+  const proto = String(req.headers['x-forwarded-proto'] || (req.socket && req.socket.encrypted ? 'https' : 'http'))
+    .split(',')[0].trim();
+  return `${proto}://${req.headers.host}`;
+}
+
+/** Same-origin check for cookie-authenticated writes. Missing Origin (curl)
+ *  is allowed for non-browser clients; the session cookie/token still gates. */
+function isSameOrigin(req) {
+  const site = req.headers['sec-fetch-site'];
+  if (site && site !== 'same-origin' && site !== 'none') return false;
+  const origin = req.headers.origin;
+  if (origin) {
+    try { return new URL(origin).origin === requestOrigin(req); } catch { return false; }
+  }
+  return true;
+}
+
+function setDashboardCookie(res, token) {
+  const parts = [
+    `${DASHBOARD_COOKIE}=${token}`,
+    'HttpOnly',
+    'SameSite=Strict',
+    'Path=/dashboard',
+    `Max-Age=${Math.floor(DASHBOARD_SESSION_TTL_MS / 1000)}`,
+  ];
+  if (DASHBOARD_COOKIE_SECURE) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearDashboardCookie(res) {
+  const parts = [`${DASHBOARD_COOKIE}=`, 'HttpOnly', 'SameSite=Strict', 'Path=/dashboard', 'Max-Age=0'];
+  if (DASHBOARD_COOKIE_SECURE) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function getDashboardSession(req) {
+  const token = readCookie(req, DASHBOARD_COOKIE);
+  if (!token) return null;
+  const entry = dashboardSessions.get(token);
+  if (!entry) return null;
+  if (entry.expires < Date.now()) {
+    dashboardSessions.delete(token);
+    return null;
+  }
+  return entry;
+}
+
+function createDashboardSession(identity) {
+  const token = randomBytes(32).toString('hex');
+  dashboardSessions.set(token, { ...identity, expires: Date.now() + DASHBOARD_SESSION_TTL_MS });
+  return token;
+}
+
+function destroyDashboardSession(req) {
+  const token = readCookie(req, DASHBOARD_COOKIE);
+  if (token) dashboardSessions.delete(token);
+}
+
+/** Resolve a pasted token to a session identity. */
+function identityFromToken(token) {
+  if (!token || typeof token !== 'string') return null;
+  if (ADMIN_TOKEN && admin.safeEqual(token, ADMIN_TOKEN)) return { admin: true };
+  const hash = analytics.sha256Hex(token.trim());
+  const widgets = analytics.latestWidgets(analytics.readJsonl(ANALYTICS_PATHS.widgetsFile));
+  const widget = widgets.find((w) => w.ownerTokenHash === hash);
+  return widget ? { admin: false, widgetId: widget.id } : null;
+}
+
+function sessionIdentity(req) {
+  const entry = getDashboardSession(req);
+  if (!entry) return null;
+  return { admin: Boolean(entry.admin), widgetId: entry.widgetId || null };
+}
+
+/** Shared gate for /dashboard/api/* : returns {ok, admin, widgetId} or sends 401. */
+function requireDashboardSession(req, res) {
+  const identity = sessionIdentity(req);
+  if (!identity) {
+    sendJson(res, 401, { error: 'authentication required' });
+    return null;
+  }
+  return identity;
+}
+
+function parseDashboardRange(url) {
+  const toParam = url.searchParams.get('to');
+  const fromParam = url.searchParams.get('from');
+  const to = toParam ? new Date(toParam) : new Date();
+  const from = fromParam ? new Date(fromParam) : new Date(to.getTime() - 7 * 24 * 60 * 60 * 1000);
+  if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) return { error: 'invalid from/to date' };
+  if (from > to) return { error: '"from" must be before "to"' };
+  return { from: from.toISOString(), to: to.toISOString() };
+}
+
+async function handleDashboardPage(req, res) {
+  if (!ANALYTICS_ENABLED) {
+    sendJson(res, 404, { error: 'analytics is not enabled on this server' });
+    return;
+  }
+  const identity = sessionIdentity(req);
+  res.setHeader('Cache-Control', 'no-store');
+  if (!identity) {
+    // 401 with the login page: the route is gated, the login form is the body.
+    res.writeHead(401, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+    });
+    res.end(dashboard.renderDashboardHtml({ authed: false }));
+    return;
+  }
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(dashboard.renderDashboardHtml({ authed: true }));
+}
+
+async function handleDashboardSession(req, res, url) {
+  if (req.method === 'DELETE') {
+    if (!isSameOrigin(req)) { sendJson(res, 403, { error: 'cross-origin request blocked' }); return; }
+    destroyDashboardSession(req);
+    clearDashboardCookie(res);
+    sendJson(res, 204, {});
+    return;
+  }
+  if (!isSameOrigin(req)) { sendJson(res, 403, { error: 'cross-origin request blocked' }); return; }
+  let parsed;
+  try {
+    const raw = await readBody(req, BODY_LIMIT);
+    parsed = raw.trim() ? JSON.parse(raw) : {};
+  } catch (err) {
+    sendJson(res, err.status === 413 ? 413 : 400, { error: 'invalid JSON body' });
+    return;
+  }
+  const identity = identityFromToken(parsed && parsed.token);
+  if (!identity) {
+    sendJson(res, 401, { error: 'invalid token' });
+    return;
+  }
+  const token = createDashboardSession(identity);
+  setDashboardCookie(res, token);
+  sendJson(res, 200, {
+    ok: true,
+    role: identity.admin ? 'admin' : 'owner',
+    widgetId: identity.widgetId || null,
+  });
+}
+
+function handleDashboardMe(req, res) {
+  const identity = requireDashboardSession(req, res);
+  if (!identity) return;
+  sendJson(res, 200, { ok: true, role: identity.admin ? 'admin' : 'owner', widgetId: identity.widgetId });
+}
+
+function handleDashboardWidgets(req, res) {
+  const identity = requireDashboardSession(req, res);
+  if (!identity) return;
+  const widgets = analytics.latestWidgets(analytics.readJsonl(ANALYTICS_PATHS.widgetsFile));
+  const scoped = identity.admin
+    ? widgets
+    : widgets.filter((w) => w.id === identity.widgetId);
+  if (!identity.admin && scoped.length === 0) {
+    sendJson(res, 403, { error: 'not authorized for this widget' });
+    return;
+  }
+  sendJson(res, 200, { widgets: scoped.map(sanitizeWidget) });
+}
+
+function handleDashboardSummary(req, res, url, widgetId) {
+  const identity = requireDashboardSession(req, res);
+  if (!identity) return;
+  if (!analytics.isValidWidgetId(widgetId)) {
+    sendJson(res, 404, { error: 'unknown widget' });
+    return;
+  }
+  const widget = analytics.latestWidget(analytics.readJsonl(ANALYTICS_PATHS.widgetsFile), widgetId);
+  if (!widget) {
+    sendJson(res, 404, { error: 'unknown widget' });
+    return;
+  }
+  if (!identity.admin && identity.widgetId !== widgetId) {
+    sendJson(res, 403, { error: 'not authorized for this widget' });
+    return;
+  }
+  const range = parseDashboardRange(url);
+  if (range.error) {
+    sendJson(res, 400, { error: range.error });
+    return;
+  }
+  const events = analytics.readJsonl(ANALYTICS_PATHS.eventsFile);
+  // Same computeSummary and range defaults as the public endpoint.
+  sendJson(res, 200, analytics.computeSummary(events, widgetId, { from: range.from, to: range.to }));
+}
+
+async function handleRotateEmbedKey(req, res, url, widgetId) {
+  const identity = requireDashboardSession(req, res);
+  if (!identity) return;
+  if (!isSameOrigin(req)) { sendJson(res, 403, { error: 'cross-origin request blocked' }); return; }
+  if (!analytics.isValidWidgetId(widgetId)) {
+    sendJson(res, 404, { error: 'unknown widget' });
+    return;
+  }
+  const allRows = analytics.readJsonl(ANALYTICS_PATHS.widgetsFile);
+  const widget = analytics.latestWidget(allRows, widgetId);
+  if (!widget) {
+    sendJson(res, 404, { error: 'unknown widget' });
+    return;
+  }
+  if (!identity.admin && identity.widgetId !== widgetId) {
+    sendJson(res, 403, { error: 'not authorized for this widget' });
+    return;
+  }
+  const rotated = analytics.rotateEmbedKey(widget);
+  if (rotated.error) {
+    sendJson(res, 400, { error: rotated.error });
+    return;
+  }
+  // Rewrite the widget row with the new hash; last-row-wins keeps the log
+  // consistent, and old snippets stop verifying immediately.
+  const latest = analytics.latestWidgets(allRows);
+  const replaced = latest.map((w) => (w.id === widgetId ? rotated.widget : w));
+  await analytics.writeJsonl(ANALYTICS_PATHS.widgetsFile, replaced);
+  analyticsWidgets = analytics.latestWidgets(analytics.readJsonl(ANALYTICS_PATHS.widgetsFile));
+  // Return the new key exactly once. Never return owner tokens or secrets.
+  sendJson(res, 200, { ok: true, embedKey: rotated.embedKey, widget: sanitizeWidget(rotated.widget) });
 }
 
 function adminAccess(req, url) {
@@ -1701,6 +1970,35 @@ const server = http.createServer((req, res) => {
 
   if (req.method === 'GET' && pathname === '/admin/settings') {
     handleAdminSettings(req, res, url);
+    return;
+  }
+
+  // Customer dashboard (temporary shared-token access). The HTML route is
+  // gated: 401 + login page when unauthenticated, shell when signed in.
+  if (pathname === '/dashboard/analytics' && req.method === 'GET') {
+    handleDashboardPage(req, res);
+    return;
+  }
+  if (pathname === '/dashboard/api/session' && (req.method === 'POST' || req.method === 'DELETE')) {
+    handleDashboardSession(req, res, url);
+    return;
+  }
+  if (pathname === '/dashboard/api/me' && req.method === 'GET') {
+    handleDashboardMe(req, res);
+    return;
+  }
+  if (pathname === '/dashboard/api/widgets' && req.method === 'GET') {
+    handleDashboardWidgets(req, res);
+    return;
+  }
+  const dashboardSummaryMatch = req.method === 'GET' && /^\/dashboard\/api\/widgets\/([^/]+)\/summary$/.exec(pathname);
+  if (dashboardSummaryMatch) {
+    handleDashboardSummary(req, res, url, decodeURIComponent(dashboardSummaryMatch[1]));
+    return;
+  }
+  const rotateMatch = req.method === 'POST' && /^\/dashboard\/api\/widgets\/([^/]+)\/embed-key\/rotate$/.exec(pathname);
+  if (rotateMatch) {
+    handleRotateEmbedKey(req, res, url, decodeURIComponent(rotateMatch[1]));
     return;
   }
 

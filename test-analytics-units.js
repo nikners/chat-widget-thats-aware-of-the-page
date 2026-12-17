@@ -319,4 +319,79 @@ check('no attribution by default (empty options)', () => {
   assert.equal(/scriptOption\('widget-id', ''\)/.test(widgetSrc), true);
 });
 
+console.log('\ndashboard renderer + store rotation helpers');
+
+const dashboard = require('./lib/dashboard');
+
+check('renderer returns a full terminal page', () => {
+  const html = dashboard.renderDashboardHtml({ authed: false });
+  assert.equal(html.includes('<!doctype html>'), true);
+  assert.equal(html.includes('id="view-login"'), true);
+  assert.equal(html.includes('id="widget-select"'), true);
+  assert.equal(html.includes('rotate embed key'), true);
+  assert.equal(html.includes('aria-live'), true);
+  assert.equal(html.includes('prefers-reduced-motion'), true);
+});
+check('authed shell hides the login view', () => {
+  const html = dashboard.renderDashboardHtml({ authed: true });
+  assert.equal(/id="view-login"[^>]*class="[^"]*hidden/.test(html), true);
+  assert.equal(html.includes('data-authed="1"'), true);
+});
+check('buildSnippet includes api base, widget id and key', () => {
+  const s = dashboard.buildSnippet('http://x:1234', 'w_abc123', 'SECRETKEY');
+  assert.equal(s.includes('http://x:1234/widget.js'), true);
+  assert.equal(s.includes('data-widget-id="w_abc123"'), true);
+  assert.equal(s.includes('data-embed-key="SECRETKEY"'), true);
+});
+check('buildSnippet escapes HTML in id/key', () => {
+  const s = dashboard.buildSnippet('http://x', 'w_</script>', 'K"><script>alert(1)</script>');
+  assert.equal(s.includes('data-widget-id="w_&lt;/script&gt;"'), true);
+  assert.equal(s.includes('data-embed-key="K&quot;&gt;&lt;script&gt;'), true);
+});
+check('defaultRange is a 7-day window ending now', () => {
+  const now = new Date('2026-06-01T00:00:00.000Z');
+  const r = dashboard.defaultRange(now);
+  assert.equal(Math.abs(new Date(r.to).getTime() - now.getTime()) < 5, true);
+  assert.equal(Math.round((new Date(r.to) - new Date(r.from)) / 3600000), 168);
+});
+check('dateInputValue uses local calendar date', () => {
+  const v = dashboard.dateInputValue('2026-03-04T05:00:00.000Z');
+  assert.equal(/^\d{4}-\d{2}-\d{2}$/.test(v), true);
+});
+
+check('writeJsonl rewrites rows and latestWidget returns last', async () => {
+  const f = path.join(tmp, 'rewrite.jsonl');
+  const a = store.createWidget({ name: 'A', allowedOrigins: [], owner: { id: 'u1' } });
+  const b = store.createWidget({ name: 'B', allowedOrigins: [], owner: { id: 'u2' } });
+  await store.writeJsonl(f, [a.widget, b.widget]);
+  assert.equal(store.readJsonl(f).length, 2);
+  // Rewrite with only B (simulating a single-row replacement) and read back.
+  await store.writeJsonl(f, [b.widget]);
+  assert.equal(store.readJsonl(f).length, 1);
+  assert.equal(store.latestWidget(store.readJsonl(f), a.widget.id), null);
+  assert.equal(store.latestWidget(store.readJsonl(f), b.widget.id).id, b.widget.id);
+});
+check('latestWidgets keeps last row per id (last-row-wins)', () => {
+  const oldRow = { id: 'w_1', embedKeyHash: 'old', status: 'active', ownerTokenHash: 't', allowedOrigins: [], name: 'x', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' };
+  const newRow = { ...oldRow, embedKeyHash: 'new', updatedAt: '2026-01-02T00:00:00Z' };
+  const latest = store.latestWidgets([oldRow, newRow]);
+  assert.equal(latest.length, 1);
+  assert.equal(latest[0].embedKeyHash, 'new');
+  assert.equal(store.latestWidget([oldRow, newRow], 'w_1').embedKeyHash, 'new');
+});
+check('rotateEmbedKey keeps identity and rotates the hash', () => {
+  const created = store.createWidget({ name: 'R', allowedOrigins: ['https://a.example'], owner: { id: 'u1' } });
+  const rotated = store.rotateEmbedKey(created.widget);
+  assert.equal(rotated.error, undefined);
+  assert.equal(rotated.widget.id, created.widget.id);
+  assert.equal(rotated.widget.owner, created.widget.owner);
+  assert.deepEqual(rotated.widget.allowedOrigins, created.widget.allowedOrigins);
+  assert.equal(rotated.widget.embedKeyHash !== created.widget.embedKeyHash, true);
+  assert.equal(rotated.embedKey.length > 20, true);
+  // Old key no longer verifies; new key does.
+  const widgets = [rotated.widget];
+  assert.equal(store.verifyWidget(widgets, { widgetId: created.widget.id, embedKey: created.embedKey, origin: 'https://a.example' }).ok, false);
+  assert.equal(store.verifyWidget(widgets, { widgetId: created.widget.id, embedKey: rotated.embedKey, origin: 'https://a.example' }).ok, true);
+});
+
 run();

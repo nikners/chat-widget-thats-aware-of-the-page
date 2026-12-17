@@ -134,3 +134,17 @@ The widget sends `widgetId`/`embedKey` on chat, suggest and feedback calls. In
 `live` mode the server rejects requests without valid attribution; in `demo`
 mode attribution is optional. Keep the embed key server-side where possible and
 rotate it by re-registering the widget (old keys stop matching).
+---
+
+## Customer dashboard (/dashboard/analytics)
+
+A separate, customer-facing UI over the same foundation. It reuses computeSummary unchanged (same math, same range defaults) and adds no schema; it only adds read/rotate endpoints and a session.
+
+> **Temporary access.** There is no signup or password database. Sign in with an existing **admin token** (sees all widgets) or a single **widget owner token** (sees only that widget). This shared-token login is a placeholder until full login/signup ships. Treat the token like a password.
+
+- **Session**: POST /dashboard/api/session with {token} sets an opaque, server-side session id in an HttpOnly; SameSite=Strict; Path=/dashboard cookie (Secure when DASHBOARD_COOKIE_SECURE=1, for HTTPS). TTL is DASHBOARD_SESSION_TTL_MS (default 8h). Sessions are in memory and do not survive a restart; logout is DELETE /dashboard/api/session.
+- **CSRF**: state-changing dashboard routes (/dashboard/api/session, rotate) check Origin/Sec-Fetch-Site are same-origin (missing Origin, e.g. curl, is allowed for non-browser clients). Combined with SameSite=Strict this blocks cross-site cookie abuse.
+- **Endpoints**: GET /dashboard/api/me, GET /dashboard/api/widgets (admin: all; owner: own only), GET /dashboard/api/widgets/:id/summary?from&to (owner: own widget only, else 403), and POST /dashboard/api/widgets/:id/embed-key/rotate (owner/admin).
+- **Embed keys**: stored only as hashes, so the dashboard cannot reveal an existing key. The Embed panel shows a placeholder plus **Rotate embed key**. Rotation generates a new key, rewrites the widget row, and returns the new key **once**. **The old key is invalidated immediately and existing snippets using it break until updated** — the panel requires an explicit confirmation and warns about this. Owner tokens are never rendered; the embed key appears only in the explicit rotation/snippet result.
+- **Isolation from platform views**: /admin/analytics and /metrics remain platform-level, local/token-gated observability over process metrics. They do not read these stores and are not merged into the customer dashboard.
+- **Privacy**: the dashboard never receives message text or page content; it only reads aggregate summaries and hashed page ids, exactly as the public summary endpoint does.
