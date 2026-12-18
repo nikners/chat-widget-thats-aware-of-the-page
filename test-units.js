@@ -864,8 +864,9 @@ checkContains('landing closing CTA', landingHtml, 'Build something real in minut
 checkContains('landing CTA goes to pricing', landingHtml, 'href="/pricing"');
 checkContains('pricing CTA goes to signup', pricingHtml, 'href="/signup"');
 checkContains('pricing links to login', pricingHtml, 'href="/login"');
-checkContains('dark grass palette', landingHtml, '#102319');
-checkContains('grass accent', landingHtml, '#78DC91');
+checkContains('botanical background', landingHtml, '#EAF1E8');
+checkContains('botanical text', landingHtml, '#193D29');
+checkContains('botanical accent', landingHtml, '#456F50');
 checkContains('reveal script respects reduced motion', marketing.REVEAL_SCRIPT, 'prefers-reduced-motion');
 checkAbsent('no external stylesheet', landingHtml, '<link rel="stylesheet"');
 checkAbsent('no external script', landingHtml, '<script src=');
