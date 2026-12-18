@@ -852,6 +852,24 @@ checkContains('trace ring is bounded', serverSrcForAdmin, 'TRACE_MAX');
 checkContains('minute buckets are bounded', serverSrcForAdmin, 'BUCKET_COUNT');
 checkContains('buckets are exposed on the trace endpoint', serverSrcForAdmin, 'buckets: metrics.buckets');
 
+console.log('\npublic product pages');
+const marketing = require('./lib/marketing');
+const landingHtml = marketing.renderLanding({ demoUrl: 'http://127.0.0.1:8180/product.html' });
+const pricingHtml = marketing.renderPricing({ demoUrl: 'http://127.0.0.1:8180/product.html' });
+checkContains('landing hero', landingHtml, 'Answers about the page');
+checkContains('landing product showcase', landingHtml, 'land-showcase');
+checkContains('landing pricing link', landingHtml, 'href="/pricing"');
+checkContains('landing FAQ', landingHtml, 'id="faq"');
+checkContains('landing closing CTA', landingHtml, 'Build something real in minutes');
+checkContains('landing CTA goes to pricing', landingHtml, 'href="/pricing"');
+checkContains('pricing CTA goes to signup', pricingHtml, 'href="/signup"');
+checkContains('pricing links to login', pricingHtml, 'href="/login"');
+checkContains('dark grass palette', landingHtml, '#102319');
+checkContains('grass accent', landingHtml, '#78DC91');
+checkContains('reveal script respects reduced motion', marketing.REVEAL_SCRIPT, 'prefers-reduced-motion');
+checkAbsent('no external stylesheet', landingHtml, '<link rel="stylesheet"');
+checkAbsent('no external script', landingHtml, '<script src=');
+
 console.log('\ngreeting rotation');
 
 checkContains('greeting override kept', widgetSrc, "'greeting',");

@@ -109,11 +109,35 @@ until then). Gating points:
 `POST /api/widgets` (login + CSRF) creates a widget owned by the customer
 (`ownerUserId` set) and returns the embed key once.
 
-## Marketing
+## Marketing and customer entry points
 
-`GET /marketing` is a temporary product page with a single Enterprise CTA,
-accessible to all (no auth). It links to `/dashboard/analytics`, where a customer
-can sign up/sign in and subscribe (demo).
+- `GET /` and `GET /marketing` serve the public product page (no auth), with a
+  single **Get started** CTA and a demo-payment note.
+- `GET /signup` and `GET /login` are standalone customer auth pages. They post to
+  the existing `POST /auth/signup` / `POST /auth/login` endpoints and redirect to
+  `/dashboard`.
+- `GET /dashboard` (alias `/dashboard/analytics`) is the customer home:
+  subscription status, embed snippet and analytics. Platform token access stays
+  available there but is labelled **Platform access (temporary)**.
+- `GET /admin/analytics` and `/admin/settings` are the separate, loopback/token
+  gated platform console &mdash; not the customer default.
+- `GET /pricing` is public and links into signup/login; the CTA on `/` goes to
+  pricing first.
+
+## Templates and library (entitlement-gated)
+
+- `GET /dashboard/templates` and `/dashboard/library` require a customer session
+  and render a blocked/renew state when the subscription is not entitled.
+- `GET /dashboard/api/templates` returns the static catalog plus the customer's
+  claims and owned widgets. It returns 402 with `reason`/`renewUrl` when blocked.
+- `POST /dashboard/api/templates/:id/claim` is idempotent: a repeat returns
+  `alreadyClaimed:true` and the UI shows "In library".
+- `POST /dashboard/api/templates/:id/apply` requires a previous claim and a
+  widget owned by the customer. It records the widget id and returns a snippet
+  with `data-theme`, `data-greeting` and `data-prompts` presets.
+- Storage: `data/template-claims.jsonl` (`TEMPLATES_DIR` overrides the directory).
+  Rows are append-only with last-row-wins per `(userId, templateId)`. No existing
+  store changes shape; embed keys remain hash-only and are never returned.
 
 ## JSONL choice and migration
 

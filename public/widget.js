@@ -75,6 +75,10 @@
     brand: 'BOLD',
     tagline: 'Page Assistant',
     position: 'bottom-right',
+    // Optional embed preset, used by dashboard templates. A visitor can still
+    // switch themes; the saved preference wins on the next load unless the
+    // embed explicitly pins a theme here.
+    theme: scriptOption('theme', ''),
     // Single greeting, still overridable with data-greeting.
     greeting: scriptOption(
       'greeting',
@@ -2438,7 +2442,7 @@
     storage.setTheme(next);
   }
 
-  applyTheme(storage.getTheme());
+  applyTheme(THEMES.indexOf(CONFIG.theme) !== -1 ? CONFIG.theme : storage.getTheme());
 
   // A theme change (including a host or test setting data-theme directly) also
   // pulls in the full stylesheet, so colours are correct without an open.

@@ -181,7 +181,13 @@ def main():
 
             # --- copy writes the snippet ---
             page.click("#copy-btn")
-            page.wait_for_function("!document.querySelector('#toast').classList.contains('hidden')", timeout=5000)
+            # Wait for the *copy* toast text, not just visibility: the rotation
+            # toast may still be on screen when this check starts.
+            page.wait_for_function(
+                "() => { var t = document.getElementById('toast'); "
+                "return t && !t.classList.contains('hidden') && /copied/i.test(t.textContent || ''); }",
+                timeout=5000,
+            )
             check("copy toast shown", "copied" in (page.text_content("#toast") or "").lower())
             clip = page.evaluate("navigator.clipboard.readText()")
             check("clipboard contains snippet with new key", new_key in clip and f"{BASE}/widget.js" in clip, clip[:120])
@@ -194,7 +200,11 @@ def main():
             page.click("#copy-btn")
             page.wait_for_function("window.__execCopy === true", timeout=5000)
             check("copy falls back to execCommand", page.evaluate("window.__execCopy") is True)
-            page.wait_for_function("!document.querySelector('#toast').classList.contains('hidden')", timeout=5000)
+            page.wait_for_function(
+                "() => { var t = document.getElementById('toast'); "
+                "return t && !t.classList.contains('hidden') && /copied/i.test(t.textContent || ''); }",
+                timeout=5000,
+            )
             check("copy fallback reports success", "copied" in (page.text_content("#toast") or "").lower())
 
             # --- owner login: sees only own widget, 403 on the other ---

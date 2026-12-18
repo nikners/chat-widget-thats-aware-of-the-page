@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Page-aware chat widget</title>
+    <script>
+      // Replaced by server.js at request time so the public pages know the
+      // configured demo/API URLs. Left as-is during local Vite dev.
+      window.__APP_CONFIG__ = { demoUrl: "__DEMO_URL__", apiBase: "__API_BASE__" };
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>

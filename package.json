@@ -8,14 +8,21 @@
     "start": "node server.js",
     "demo": "node demo-server.js",
     "dev": "node server.js",
-    "test": "node test-units.js && node test-gemini.js && node test-analytics-units.js && node test-analytics-integration.js",
+    "build:web:css": "node scripts/build-web-css.js",
+    "build:web": "npm run build:web:css && node scripts/build-web.js",
+    "test": "node test-units.js && node test-gemini.js && node test-analytics-units.js && node test-analytics-integration.js && node test-templates.js",
     "test:dashboard": "python test-dashboard.py",
     "test:auth": "node test-accounts-units.js && node test-auth-integration.js",
-    "test:dashboard:customer": "python test-dashboard-customer.py"
+    "test:dashboard:customer": "python test-dashboard-customer.py",
+    "test:public": "python test-public-react.py"
   },
   "engines": {
     "node": ">=18"
   },
-  "dependencies": {},
-  "license": "MIT"
+  "license": "MIT",
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  }
 }

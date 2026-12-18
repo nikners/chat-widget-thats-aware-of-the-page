@@ -31,6 +31,7 @@ const { randomUUID, createHash, randomBytes } = require('node:crypto');
 const zlib = require('node:zlib');
 
 const { loadEnv } = require('./lib/env');
+const ui = require('./lib/ui');
 const { RateLimiter } = require('./lib/rate-limit');
 const { parseAllowedOrigins, isOriginAllowed, describeAllowedOrigins } = require('./lib/origin');
 const { redactPageContext } = require('./lib/pii');
@@ -51,6 +52,8 @@ const { askGemini, streamGemini, hasKey, MODEL, MODELS } = require('./lib/gemini
 const analytics = require('./lib/analytics-store');
 const dashboard = require('./lib/dashboard');
 const accounts = require('./lib/accounts-store');
+const templates = require('./lib/templates');
+const marketing = require('./lib/marketing');
 
 // Load .env before anything reads process.env.
 const envInfo = loadEnv(__dirname);
@@ -112,6 +115,14 @@ const ANALYTICS_RETENTION_DAYS = num(process.env.ANALYTICS_RETENTION_DAYS, 90);
 const ANALYTICS_HMAC_SECRET =
   process.env.ANALYTICS_HMAC_SECRET || randomBytes(32).toString('hex');
 const WIDGET_ADMIN_TOKEN = (process.env.WIDGET_ADMIN_TOKEN || '').trim();
+// Widget templates + per-customer library. Additive JSONL, separate from the
+// widget registry so existing widget rows keep their exact shape.
+const TEMPLATE_PATHS = templates.defaultPaths(
+  process.env.TEMPLATES_DIR ? path.resolve(__dirname, process.env.TEMPLATES_DIR) : null
+);
+// Used only to print the correct live-demo link on the public page.
+const DEMO_PORT = num(process.env.DEMO_PORT, 8080);
+const DEMO_HOST = process.env.DEMO_HOST || '127.0.0.1';
 
 // Customer dashboard (temporary shared-token access). Sessions are opaque ids
 // stored server-side, handed out in an HttpOnly SameSite=Strict cookie scoped
@@ -246,13 +257,19 @@ function routeKey(method, pathname) {
   if (pathname === '/admin/analytics' && method === 'GET') return 'GET /admin/analytics';
   if (pathname === '/admin/trace' && method === 'GET') return 'GET /admin/trace';
   if (pathname === '/admin/settings' && method === 'GET') return 'GET /admin/settings';
-  if (pathname === '/dashboard/analytics' && method === 'GET') return 'GET /dashboard/analytics';
+  if ((pathname === '/dashboard' || pathname === '/dashboard/analytics') && method === 'GET') return 'GET /dashboard';
   if (pathname === '/dashboard/api/session' && (method === 'POST' || method === 'DELETE')) return 'POST/DELETE /dashboard/api/session';
   if (pathname === '/dashboard/api/me' && method === 'GET') return 'GET /dashboard/api/me';
   if (pathname === '/dashboard/api/widgets' && method === 'GET') return 'GET /dashboard/api/widgets';
   if (pathname.startsWith('/dashboard/api/widgets/') && pathname.endsWith('/summary') && method === 'GET') return 'GET /dashboard/api/widgets/:id/summary';
   if (pathname.endsWith('/embed-key/rotate') && method === 'POST') return 'POST /dashboard/api/widgets/:id/embed-key/rotate';
+  if (['/dashboard/templates', '/dashboard/library', '/dashboard/settings'].indexOf(pathname) !== -1 && method === 'GET') return 'GET ' + pathname;
+  if (pathname === '/dashboard/api/templates' && method === 'GET') return 'GET /dashboard/api/templates';
+  if (pathname.startsWith('/dashboard/api/templates/') && pathname.endsWith('/claim') && method === 'POST') return 'POST /dashboard/api/templates/:id/claim';
+  if (pathname.startsWith('/dashboard/api/templates/') && pathname.endsWith('/apply') && method === 'POST') return 'POST /dashboard/api/templates/:id/apply';
   if (pathname === '/marketing' && method === 'GET') return 'GET /marketing';
+  if (pathname === '/pricing' && method === 'GET') return 'GET /pricing';
+  if ((pathname === '/login' || pathname === '/signup') && method === 'GET') return 'GET ' + pathname;
   if (pathname === '/auth/signup' && method === 'POST') return 'POST /auth/signup';
   if (pathname === '/auth/login' && method === 'POST') return 'POST /auth/login';
   if (pathname === '/auth/logout' && method === 'POST') return 'POST /auth/logout';
@@ -484,6 +501,56 @@ const MIME = {
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
 };
+
+/* ------------------------------------------------------------------ */
+/* Public React pages (public/app)                                      */
+/*                                                                     */
+/* The public presentation pages are a React build served from          */
+/* public/app. The build is committed, so runtime needs no npm install  */
+/* or bundler and stays offline-friendly. If the build is absent, the   */
+/* routes fall back to the server-rendered HTML below, so the app still */
+/* works from a clean checkout with only Node.                           */
+/* ------------------------------------------------------------------ */
+const PUBLIC_APP_DIR = path.join(PUBLIC_DIR, 'app');
+const PUBLIC_APP_INDEX = path.join(PUBLIC_APP_DIR, 'index.html');
+
+function renderPublicApp() {
+  let html;
+  try {
+    html = fs.readFileSync(PUBLIC_APP_INDEX, 'utf8');
+  } catch {
+    return null;
+  }
+  // Inject the configured URLs; the bundled page cannot read server env.
+  return html
+    .replace(/__DEMO_URL__/g, `http://${DEMO_HOST}:${DEMO_PORT}/product.html`)
+    .replace(/__API_BASE__/g, `http://${HOST}:${PORT}`);
+}
+
+/** Serve the React public app for a page route. Returns false if not built. */
+function servePublicApp(req, res) {
+  if (req.method !== 'GET') return false;
+  const html = renderPublicApp();
+  if (!html) return false;
+  sendText(res, 200, html, 'text/html; charset=utf-8');
+  return true;
+}
+
+/** Serve a static asset under /app/ from public/app, with traversal guard. */
+function servePublicAppAsset(req, res, pathname) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') { sendText(res, 405, 'Method not allowed'); return; }
+  const rel = decodeURIComponent(pathname.slice('/app/'.length));
+  const requested = path.resolve(PUBLIC_APP_DIR, `.${path.sep}${rel}`);
+  const within = requested === PUBLIC_APP_DIR || requested.startsWith(PUBLIC_APP_DIR + path.sep);
+  if (!within || !fs.existsSync(requested) || !fs.statSync(requested).isFile()) {
+    sendText(res, 404, `Not found: ${pathname}`);
+    return;
+  }
+  const type = MIME[path.extname(requested).toLowerCase()] || 'application/octet-stream';
+  res.writeHead(200, { 'Content-Type': type, 'Content-Length': fs.statSync(requested).size, 'Cache-Control': 'no-cache' });
+  if (req.method === 'HEAD') { res.end(); return; }
+  fs.createReadStream(requested).pipe(res);
+}
 
 /**
  * CORS headers.
@@ -1614,7 +1681,9 @@ function parseDashboardRange(url) {
 
 async function handleDashboardPage(req, res) {
   if (!ANALYTICS_ENABLED) {
-    sendJson(res, 404, { error: 'analytics is not enabled on this server' });
+    // Not a generic error: explain exactly what to configure.
+    res.setHeader('Cache-Control', 'no-store');
+    sendText(res, 200, renderAnalyticsSetupHtml(), 'text/html; charset=utf-8');
     return;
   }
   const actor = dashboardActor(req);
@@ -1867,42 +1936,469 @@ function dashboardActor(req) {
 }
 
 function renderMarketingHtml() {
-  return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark">
-<title>widget-aware-analytics</title>
-<style>
-  :root { color-scheme: dark; --bg:#050806; --panel:#070c09; --frame:#2C5A3F; --title:#3DDC84; --text:#D8F5E1; --muted:#8FB59B; --shadow:#14301F; }
-  * { box-sizing:border-box; border-radius:0; }
-  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px;
-    background:var(--bg); color:var(--text);
-    font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:15px; line-height:1.5; }
-  .card { max-width:560px; width:100%; background:var(--panel); border:1px solid var(--frame);
-    box-shadow:5px 5px 0 var(--shadow); padding:28px; }
-  h1 { margin:0 0 4px; color:var(--title); font-size:22px; }
-  .prompt { color:var(--title); font-weight:700; }
-  p { color:var(--muted); }
-  ul { color:var(--text); padding-left:20px; }
-  .cta { display:inline-flex; align-items:center; justify-content:center; min-height:44px; padding:0 18px;
-    margin-top:12px; background:var(--title); color:#04120a; font-weight:700; text-decoration:none; border:1px solid var(--title); }
-  .cta:hover { background:#6bf5a4; }
-  :focus-visible { outline:2px solid var(--title); outline-offset:2px; }
-  .demo { color:var(--title); font-size:13px; border:1px dashed var(--frame); padding:10px 12px; margin-top:16px; }
-</style></head><body>
-  <main class="card">
-    <div class="prompt">$ widget-aware-analytics_</div>
-    <h1>Page-aware chat, with a dashboard</h1>
-    <p>Ask questions about the page you're on. Every chat can be attributed to a widget and reviewed in a scoped analytics dashboard.</p>
-    <ul>
-      <li>Highlight-to-ask and a live co-browsing pointer</li>
-      <li>Generated cards and structure-aware starter questions</li>
-      <li>Per-widget summaries with hashed pages</li>
-    </ul>
-    <a class="cta" href="/dashboard/analytics">[ Enterprise — try it ]</a>
-    <p class="demo">Demo: customer accounts and checkout on this site are simulated. No real charge is made and no card is processed.</p>
-  </main>
-</body></html>`;
+  return marketing.renderLanding({
+    demoUrl: `http://${DEMO_HOST}:${DEMO_PORT}/product.html`,
+    apiBase: `http://${HOST}:${PORT}`,
+  });
+}
+
+/** Public pricing page. One plan; CTA leads to signup (or login if already registered). */
+function renderPricingHtml() {
+  return marketing.renderPricing({
+    demoUrl: `http://${DEMO_HOST}:${DEMO_PORT}/product.html`,
+  });
+}
+
+/**
+ * Standalone customer auth pages (/login, /signup).
+ *
+ * These post to the same JSON endpoints the dashboard uses; they are a clearer
+ * front door, not a new auth mechanism. Platform/admin token access stays on
+ * the dashboard and is never advertised here.
+ */
+function renderAuthHtml(mode) {
+  const isSignup = mode === 'signup';
+  const body = `
+<section class="ui-card" style="max-width:440px;margin:0 auto">
+  <p class="ui-kicker">Customer account</p>
+  <h1 style="font-size:1.6rem">${isSignup ? 'Create your account' : 'Sign in'}</h1>
+  <p class="muted">${isSignup ? 'Start with a free demo account. No card, no charge.' : 'Manage your subscription, embed snippet and analytics.'}</p>
+  <form id="auth-form" novalidate>
+    <label class="ui-field" for="email"><span>Email</span>
+      <input class="ui-input" id="email" name="email" type="email" autocomplete="email" required>
+    </label>
+    <label class="ui-field" for="password"><span>Password${isSignup ? ' (min 8 characters)' : ''}</span>
+      <input class="ui-input" id="password" name="password" type="password" autocomplete="${isSignup ? 'new-password' : 'current-password'}" required>
+    </label>
+    <button id="submit" class="ui-btn ui-btn--primary" type="submit" style="width:100%">
+      ${isSignup ? 'Create account' : 'Sign in'}
+    </button>
+  </form>
+  <p id="error" class="ui-alert ui-alert--bad hidden" role="alert"></p>
+  <hr class="ui-divider">
+  <p class="muted" style="margin:0">${isSignup
+    ? 'Already have an account? <a href="/login">Sign in</a>.'
+    : 'New here? <a href="/signup">Create an account</a>.'}</p>
+</section>`;
+
+  const script = `
+(function(){
+  var form=document.getElementById('auth-form'),err=document.getElementById('error'),btn=document.getElementById('submit');
+  form.addEventListener('submit',function(e){
+    e.preventDefault();
+    err.classList.add('hidden');
+    var email=document.getElementById('email').value.trim();
+    var password=document.getElementById('password').value;
+    if(!email||!password){err.textContent='Email and password are required.';err.classList.remove('hidden');return;}
+    btn.disabled=true;
+    fetch(${JSON.stringify(isSignup ? '/auth/signup' : '/auth/login')},{
+      method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({email:email,password:password})
+    }).then(function(r){
+      return r.json().catch(function(){return {};}).then(function(d){return {status:r.status,data:d};});
+    }).then(function(res){
+      btn.disabled=false;
+      if(res.status===201||res.status===200){window.location.href='/dashboard';return;}
+      if(res.status===409){err.textContent='That email already has an account. Try signing in.';}
+      else if(res.status===401){err.textContent='Invalid email or password.';}
+      else if(res.status===429){err.textContent='Too many attempts. Wait a moment and try again.';}
+      else if(res.status===400){err.textContent=(res.data&&res.data.error)||'Check your details and try again.';}
+      else {err.textContent='Something went wrong ('+res.status+'). Try again.';}
+      err.classList.remove('hidden');
+    }).catch(function(){btn.disabled=false;err.textContent='Network error. Check your connection.';err.classList.remove('hidden');});
+  });
+})();`;
+
+  return ui.shell({
+    title: isSignup ? 'Create account' : 'Sign in',
+    active: isSignup ? '/signup' : '/login',
+    body,
+    mainClass: 'ui-main--narrow',
+    script,
+    nav: [
+      { href: '/marketing', label: 'Product' },
+      { href: '/pricing', label: 'Pricing' },
+      { href: '/login', label: 'Sign in' },
+      { href: '/signup', label: 'Get started' },
+    ],
+  });
+}
+
+/**
+ * Shown at /dashboard when per-widget analytics is disabled.
+ *
+ * A bare "analytics is not enabled" JSON 404 is a dead end: it does not say what
+ * to set or where. This page states the current mode and the exact variables
+ * needed to turn it on, plus what each mode does.
+ */
+function renderAnalyticsSetupHtml() {
+  const body = `
+<section class="ui-card">
+  <p class="ui-kicker">Dashboard</p>
+  <h1 style="font-size:1.7rem">Analytics is not enabled yet</h1>
+  <p class="muted">This server is running with <code>ANALYTICS_MODE=${ui.escapeHtml(ANALYTICS_MODE)}</code>.
+    The customer dashboard needs events to be recorded, so it is unavailable until analytics is turned on.</p>
+
+  <div class="ui-alert ui-alert--warn">
+    <strong>Current mode:</strong> ${ui.escapeHtml(ANALYTICS_MODE)} &mdash; valid values are
+    <code>off</code> (default), <code>demo</code> or <code>live</code>.
+  </div>
+
+  <h2>Enable it</h2>
+  <p class="muted">Add these to your <code>.env</code> (or the process environment), then restart the server:</p>
+  <pre class="ui-code">ANALYTICS_MODE=demo
+ANALYTICS_DIR=./data
+ANALYTICS_HMAC_SECRET=replace-with-a-long-random-string
+ANALYTICS_RETENTION_DAYS=90
+
+# Needed to register widgets / reach the platform admin pages:
+ADMIN_TOKEN=replace-with-a-long-random-token</pre>
+  <ul>
+    <li><code>ANALYTICS_MODE=demo</code> stores events; widget attribution is optional.</li>
+    <li><code>ANALYTICS_MODE=live</code> also requires every chat/suggest/feedback request to carry a valid widget id and embed key.</li>
+    <li><code>ANALYTICS_HMAC_SECRET</code> keeps session/page hashes stable across restarts.</li>
+  </ul>
+
+  <h2>What then</h2>
+  <p class="muted">Once enabled, sign in here or at <a href="/login">/login</a>. Platform operators can use
+    <a href="/admin/analytics">/admin/analytics</a> (local-only by default, or token-gated).</p>
+  <p class="muted" style="margin-bottom:0">See <code>docs/ANALYTICS.md</code> and <code>docs/ACCOUNTS.md</code> for the full configuration.</p>
+</section>`;
+
+  return ui.shell({ title: 'Analytics setup', active: '/dashboard', body });
+}
+
+/**
+ * Customer templates / library page. Requires a customer session at the route
+ * level; entitlement decides whether claim/apply controls are enabled. A blocked
+ * user still sees the catalog and an explicit renew state.
+ */
+function renderTemplatesPageHtml(kind) {
+  const isLibrary = kind === 'library';
+  const active = isLibrary ? '/dashboard/library' : '/dashboard/templates';
+  const cards = templates.CATALOG.map((t) => {
+    const tone = t.preview.tone;
+    const bg = tone === 'contrast' ? '#000000' : tone === 'light' ? '#ffffff' : '#171a20';
+    const fg = tone === 'light' ? '#14171d' : '#f3f4f6';
+    return `
+<article class="ui-card" data-template="${ui.escapeHtml(t.id)}">
+  <div style="background:${ui.escapeHtml(bg)};color:${ui.escapeHtml(fg)};border-radius:8px;padding:1rem;min-height:110px;display:flex;flex-direction:column;justify-content:space-between;border:1px solid var(--ui-border)">
+    <span style="font-size:.72rem;text-transform:uppercase;letter-spacing:.08em;opacity:.8">${ui.escapeHtml(t.category)}</span>
+    <strong style="font-size:1.05rem;color:${ui.escapeHtml(t.preview.accent)}">${ui.escapeHtml(t.preview.label)}</strong>
+    <span class="ui-mono" style="font-size:.72rem;opacity:.75">${ui.escapeHtml(t.theme)} theme</span>
+  </div>
+  <h3 style="margin:.9rem 0 .25rem">${ui.escapeHtml(t.name)}</h3>
+  <p class="muted" style="font-size:.88rem">${ui.escapeHtml(t.summary)}</p>
+  <p class="ui-help" style="margin:.3rem 0">${ui.escapeHtml(t.greeting)}</p>
+  <div class="ui-row" style="margin-top:.6rem">
+    <button class="ui-btn ui-btn--primary ui-claim" type="button" data-id="${ui.escapeHtml(t.id)}">Claim</button>
+    <button class="ui-btn ui-apply hidden" type="button" data-id="${ui.escapeHtml(t.id)}">Apply</button>
+    <span class="ui-badge ui-state hidden" data-id="${ui.escapeHtml(t.id)}">In library</span>
+  </div>
+</article>`;
+  }).join('');
+
+  const body = `
+<div class="ui-spread" style="margin-bottom:1.25rem">
+  <div>
+    <p class="ui-kicker">Customer dashboard</p>
+    <h1 style="font-size:1.7rem;margin:0">${isLibrary ? 'Your library' : 'Widget templates'}</h1>
+    <p class="muted" style="margin:.3rem 0 0">${isLibrary
+      ? 'Templates you claimed, with the widget each was applied to.'
+      : 'Claim a preset once, then apply it to a widget to get a ready-made embed snippet.'}</p>
+  </div>
+  <nav class="ui-row" aria-label="Dashboard sections">
+    <a class="ui-btn ui-btn--sm" href="/dashboard">Overview</a>
+    <a class="ui-btn ui-btn--sm" href="/dashboard/analytics">Analytics</a>
+    <a class="ui-btn ui-btn--sm" href="${isLibrary ? '/dashboard/templates' : '/dashboard/library'}">${isLibrary ? 'Templates' : 'Library'}</a>
+    <a class="ui-btn ui-btn--sm" href="/dashboard/settings">Settings</a>
+  </nav>
+</div>
+
+<div id="blocked" class="ui-alert ui-alert--warn hidden" role="status"></div>
+<div id="notice" class="ui-alert ui-alert--info hidden" role="status" aria-live="polite"></div>
+<p class="ui-loading hidden" id="loading"><span class="ui-spinner" aria-hidden="true"></span> Loading&hellip;</p>
+
+${isLibrary ? '' : '<div class="ui-grid">' + cards + '</div>'}
+${isLibrary ? '<div id="library-list" class="ui-stack"></div>' : ''}
+
+<section class="ui-card hidden" id="snippet-card" style="margin-top:1.5rem">
+  <h2 style="font-size:1.1rem">Applied snippet</h2>
+  <pre class="ui-code" id="snippet"></pre>
+  <p class="ui-help">The embed key is a secret and cannot be read back. Rotate it in
+    <a href="/dashboard">the dashboard</a> and replace <code>ROTATE_TO_GET_KEY</code> before publishing.</p>
+</section>`;
+
+  const script = `
+(function () {
+  'use strict';
+  var blocked = document.getElementById('blocked');
+  var notice = document.getElementById('notice');
+  var loading = document.getElementById('loading');
+  var snippetCard = document.getElementById('snippet-card');
+  var snippetEl = document.getElementById('snippet');
+  var isLibrary = ${isLibrary ? 'true' : 'false'};
+  var state = { csrf: null, entitled: false, claims: {}, widgets: [] };
+
+  function show(html, cls) {
+    notice.className = 'ui-alert ' + (cls || 'ui-alert--info');
+    notice.innerHTML = html;
+    notice.classList.remove('hidden');
+  }
+  function say(msg) { show(String(msg).replace(/</g, '&lt;'), 'ui-alert--info'); }
+  function api(path, opts) {
+    opts = opts || {};
+    var init = { method: opts.method || 'GET', credentials: 'same-origin', headers: {} };
+    if (opts.body) { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(opts.body); }
+    if (state.csrf && opts.method) init.headers['X-CSRF-Token'] = state.csrf;
+    return fetch(path, init).then(function (r) {
+      return r.text().then(function (t) { var d; try { d = t ? JSON.parse(t) : null; } catch (e) { d = {}; } return { status: r.status, ok: r.ok, data: d }; });
+    });
+  }
+  function paint() {
+    if (!state.entitled) {
+      blocked.className = 'ui-alert ui-alert--warn';
+      blocked.innerHTML = '<strong>Subscription required.</strong> Templates and your library are available with an active subscription. ' +
+        '<a href="/dashboard">Open the dashboard</a> to renew or subscribe.';
+      blocked.classList.remove('hidden');
+    } else { blocked.classList.add('hidden'); }
+    document.querySelectorAll('.ui-claim').forEach(function (b) {
+      var id = b.getAttribute('data-id');
+      var inLib = !!state.claims[id];
+      b.textContent = inLib ? 'In library' : 'Claim';
+      b.disabled = !state.entitled || inLib;
+      var apply = b.parentNode.querySelector('.ui-apply');
+      if (apply) { apply.classList.toggle('hidden', !inLib); apply.disabled = !state.entitled; }
+      var badge = b.parentNode.querySelector('.ui-state');
+      if (badge) badge.classList.toggle('hidden', !inLib);
+    });
+    if (isLibrary) renderLibrary();
+  }
+  function renderLibrary() {
+    var box = document.getElementById('library-list');
+    if (!box) return;
+    var ids = Object.keys(state.claims);
+    if (!ids.length) {
+      box.innerHTML = '<div class="ui-empty">No templates claimed yet. <a href="/dashboard/templates">Browse the catalog</a>.</div>';
+      return;
+    }
+    box.innerHTML = ids.map(function (id) {
+      var c = state.claims[id];
+      var t = c.template || { name: id, category: '', summary: '' };
+      return '<article class="ui-card"><div class="ui-spread"><div><h3 style="margin:0">' +
+        String(t.name).replace(/</g, '&lt;') + '</h3><p class="muted" style="margin:.2rem 0 0">' +
+        String(t.category).replace(/</g, '&lt;') + ' · claimed ' + String(c.claimedAt || '').slice(0, 10) + '</p></div>' +
+        '<span class="ui-badge ui-badge--good">' + (c.widgetId ? 'Applied' : 'In library') + '</span></div>' +
+        (c.widgetId ? '<p class="ui-help">Applied to widget ' + String(c.widgetId).replace(/</g, '&lt;') + '</p>' : '') +
+        '<button class="ui-btn ui-btn--sm ui-apply" type="button" data-id="' + String(id).replace(/"/g, '&quot;') + '">Apply to widget</button></article>';
+    }).join('');
+    bindApply();
+  }
+  function bindApply() {
+    document.querySelectorAll('.ui-apply').forEach(function (b) {
+      if (b.getAttribute('data-bound') === '1') return;
+      b.setAttribute('data-bound', '1');
+      b.addEventListener('click', function () { apply(b.getAttribute('data-id')); });
+    });
+  }
+  function claim(id) {
+    api('/dashboard/api/templates/' + encodeURIComponent(id) + '/claim', { method: 'POST', body: {} }).then(function (r) {
+      if (r.status === 402) { state.entitled = false; paint(); return; }
+      if (!r.ok) { say((r.data && r.data.error) || 'Could not claim template.'); return; }
+      state.claims[id] = { claimedAt: r.data.record && r.data.record.claimedAt, widgetId: null };
+      say(r.data.alreadyClaimed ? 'Already in your library.' : 'Claimed. Your library now includes this template.');
+      paint(); bindApply();
+    });
+  }
+  function apply(id) {
+    if (!state.widgets.length) { say('Create a widget in the dashboard first.'); return; }
+    var w = state.widgets[0];
+    api('/dashboard/api/templates/' + encodeURIComponent(id) + '/apply', { method: 'POST', body: { widgetId: w.id } }).then(function (r) {
+      if (r.status === 402) { state.entitled = false; paint(); return; }
+      if (!r.ok) { say((r.data && r.data.error) || 'Could not apply template.'); return; }
+      state.claims[id] = { claimedAt: r.data.record && r.data.record.claimedAt, widgetId: w.id, template: r.data.template };
+      if (snippetEl) snippetEl.textContent = r.data.snippet || '';
+      if (snippetCard) snippetCard.classList.remove('hidden');
+      say('Applied to ' + w.name + '. Copy the snippet below.');
+      paint(); bindApply();
+    });
+  }
+  document.querySelectorAll('.ui-claim').forEach(function (b) {
+    b.addEventListener('click', function () { claim(b.getAttribute('data-id')); });
+  });
+  bindApply();
+
+  loading.classList.remove('hidden');
+  api('/dashboard/api/me').then(function (r) {
+    if (r.status === 401) { window.location.href = '/login'; return null; }
+    if (!r.ok) { say('Could not load account.'); return null; }
+    state.csrf = r.data.csrf;
+    state.entitled = !!r.data.entitled;
+    return api('/dashboard/api/templates');
+  }).then(function (r) {
+    if (!r) return;
+    loading.classList.add('hidden');
+    if (r.status === 402) { state.entitled = false; paint(); return; }
+    if (!r.ok) { say('Could not load templates.'); return; }
+    state.claims = r.data.claims || {};
+    state.widgets = r.data.widgets || [];
+    paint();
+  }).catch(function () { loading.classList.add('hidden'); say('Network error.'); });
+})();`;
+
+  return ui.shell({
+    title: isLibrary ? 'Your library' : 'Widget templates',
+    active,
+    body,
+    script,
+    nav: [
+      { href: '/dashboard', label: 'Dashboard' },
+      { href: '/marketing', label: 'Product' },
+      { href: '/pricing', label: 'Pricing' },
+    ],
+  });
+}
+
+/** Customer settings: subscription management and widget creation. */
+function renderCustomerSettingsHtml() {
+  const body = `
+<div class="ui-spread" style="margin-bottom:1.25rem">
+  <div>
+    <p class="ui-kicker">Customer dashboard</p>
+    <h1 style="font-size:1.7rem;margin:0">Settings</h1>
+    <p class="muted" style="margin:.3rem 0 0">Manage the demo subscription and create widgets.</p>
+  </div>
+  <nav class="ui-row" aria-label="Dashboard sections">
+    <a class="ui-btn ui-btn--sm" href="/dashboard">Overview</a>
+    <a class="ui-btn ui-btn--sm" href="/dashboard/analytics">Analytics</a>
+    <a class="ui-btn ui-btn--sm" href="/dashboard/templates">Templates</a>
+    <a class="ui-btn ui-btn--sm" href="/dashboard/library">Library</a>
+  </nav>
+</div>
+
+<p id="notice" class="ui-alert ui-alert--info hidden" role="status" aria-live="polite"></p>
+
+<div class="ui-grid">
+  <section class="ui-card">
+    <h2 style="font-size:1.1rem">Account &amp; subscription</h2>
+    <p class="ui-help">Signed in as <span id="email" class="ui-mono">&hellip;</span></p>
+    <p id="sub-state" class="muted">Loading subscription&hellip;</p>
+    <div class="ui-row" id="sub-actions"></div>
+    <p class="ui-help" style="margin-top:.8rem">Demo checkout only: no card is processed and no charge is made.</p>
+  </section>
+
+  <section class="ui-card">
+    <h2 style="font-size:1.1rem">Create a widget</h2>
+    <form id="widget-form">
+      <label class="ui-field" for="w-name"><span>Name</span>
+        <input class="ui-input" id="w-name" name="name" placeholder="My product page" required></label>
+      <label class="ui-field" for="w-origins"><span>Allowed origins</span>
+        <input class="ui-input" id="w-origins" name="origins" placeholder="https://example.com, https://www.example.com">
+        <span class="ui-help">Comma separated. Leave empty to allow any origin in demo mode.</span></label>
+      <button class="ui-btn ui-btn--primary" type="submit">Create widget</button>
+    </form>
+    <pre id="widget-result" class="ui-code hidden"></pre>
+  </section>
+</div>`;
+
+  const script = `
+(function () {
+  'use strict';
+  var notice = document.getElementById('notice');
+  var state = { csrf: null };
+  function say(msg) { notice.textContent = msg; notice.classList.remove('hidden'); }
+  function api(path, opts) {
+    opts = opts || {};
+    var init = { method: opts.method || 'GET', credentials: 'same-origin', headers: {} };
+    if (opts.body) { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(opts.body); }
+    if (state.csrf && opts.method) init.headers['X-CSRF-Token'] = state.csrf;
+    return fetch(path, init).then(function (r) {
+      return r.text().then(function (t) { var d; try { d = t ? JSON.parse(t) : null; } catch (e) { d = {}; } return { status: r.status, ok: r.ok, data: d }; });
+    });
+  }
+  function button(id, label, cls) {
+    var b = document.createElement('button');
+    b.type = 'button'; b.id = id; b.className = 'ui-btn ui-btn--sm ' + (cls || '');
+    b.textContent = label; return b;
+  }
+  function act(path, label) {
+    api(path, { method: 'POST', body: {} }).then(function (r) {
+      if (!r.ok) { say((r.data && r.data.error) || 'Action failed.'); return; }
+      say(label); load();
+    });
+  }
+  function renderSub(me) {
+    document.getElementById('email').textContent = me.email || '(unknown)';
+    var sub = me.subscription;
+    var end = sub && sub.currentPeriodEnd ? new Date(sub.currentPeriodEnd).toLocaleDateString() : 'none';
+    var box = document.getElementById('sub-state');
+    var actions = document.getElementById('sub-actions');
+    actions.innerHTML = '';
+    if (!me.entitled) {
+      box.textContent = 'Status: blocked (' + (me.reason || 'no_subscription') + '). Period end: ' + end + '.';
+      var renew = button('sub-renew', 'Renew (demo checkout)', 'ui-btn--primary');
+      renew.addEventListener('click', function () { act('/api/checkout', 'Demo subscription active. No charge made.'); });
+      actions.appendChild(renew);
+      return;
+    }
+    box.textContent = 'Status: ' + (sub && sub.status) + ' · expires ' + end +
+      (sub && sub.cancelAtPeriodEnd ? ' · cancellation scheduled' : '') +
+      (sub && sub.paymentMethod ? ' · payment ' + sub.paymentMethod.label : '');
+    if (sub && sub.cancelAtPeriodEnd) {
+      var resume = button('sub-resume', 'Resume renewal');
+      resume.addEventListener('click', function () { act('/api/subscription/resume', 'Renewal resumed.'); });
+      actions.appendChild(resume);
+    } else {
+      var cancel = button('sub-cancel', 'Cancel at period end');
+      cancel.addEventListener('click', function () { act('/api/subscription/cancel', 'Cancellation scheduled. Access continues until period end.'); });
+      actions.appendChild(cancel);
+    }
+    var method = button('sub-method', 'Change payment method');
+    method.addEventListener('click', function () {
+      var label = window.prompt('New fake payment label:', 'Demo card');
+      if (label === null) return;
+      api('/api/subscription/payment-method', { method: 'POST', body: { label: label } }).then(function (r) {
+        say(r.ok ? 'Payment method updated (demo).' : 'Update failed.'); load();
+      });
+    });
+    actions.appendChild(method);
+  }
+  function load() {
+    api('/dashboard/api/me').then(function (r) {
+      if (r.status === 401) { window.location.href = '/login'; return; }
+      if (!r.ok) { say('Could not load account.'); return; }
+      state.csrf = r.data.csrf;
+      renderSub(r.data);
+    });
+  }
+  document.getElementById('widget-form').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var name = document.getElementById('w-name').value.trim();
+    var origins = document.getElementById('w-origins').value.split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+    if (!name) { say('Enter a widget name.'); return; }
+    api('/api/widgets', { method: 'POST', body: { name: name, allowedOrigins: origins } }).then(function (r) {
+      if (r.status === 402) { say('An active subscription is required.'); return; }
+      if (!r.ok) { say((r.data && r.data.error) || 'Widget creation failed.'); return; }
+      var pre = document.getElementById('widget-result');
+      pre.textContent = 'Widget id: ' + r.data.widget.id + '\\nEmbed key (shown once): ' + r.data.embedKey;
+      pre.classList.remove('hidden');
+      say('Widget created. Store the embed key securely.');
+    });
+  });
+  load();
+})();`;
+
+  return ui.shell({
+    title: 'Dashboard settings',
+    active: '/dashboard/settings',
+    body,
+    script,
+    nav: [
+      { href: '/dashboard', label: 'Dashboard' },
+      { href: '/marketing', label: 'Product' },
+      { href: '/pricing', label: 'Pricing' },
+    ],
+  });
 }
 
 function handleMarketing(req, res) {
@@ -2078,6 +2574,99 @@ async function handleCustomerCreateWidget(req, res) {
   analyticsWidgets = analytics.latestWidgets(analytics.readJsonl(ANALYTICS_PATHS.widgetsFile));
   log('info', 'analytics.widget_created', { widgetId: created.widget.id, ownerUserId: customer.userId });
   sendJson(res, 201, { ok: true, widget: sanitizeWidget(created.widget), embedKey: created.embedKey });
+}
+
+/** Entitlement gate for template/library API calls. */
+function templateCustomer(req, res) {
+  const entry = getAuthSession(req);
+  if (!entry) { sendJson(res, 401, { error: 'authentication required' }); return null; }
+  const ent = accounts.entitlementResponse(entry.userId);
+  if (!ent.entitled) {
+    sendJson(res, 402, {
+      blocked: true,
+      reason: ent.reason,
+      subscription: accounts.publicSubscription(ent.subscription),
+      renewUrl: '/dashboard',
+    });
+    return null;
+  }
+  return { userId: entry.userId, csrf: entry.csrf };
+}
+
+function handleTemplatesList(req, res) {
+  const customer = templateCustomer(req, res);
+  if (!customer) return;
+  const claims = templates.listClaims(TEMPLATE_PATHS.claimsFile, customer.userId);
+  const out = {};
+  for (const [id, claim] of claims) {
+    const template = templates.find(id);
+    out[id] = { ...claim, template: template ? {
+      id: template.id, name: template.name, category: template.category,
+      summary: template.summary, theme: template.theme,
+    } : null };
+  }
+  const widgets = analytics.latestWidgets(analytics.readJsonl(ANALYTICS_PATHS.widgetsFile))
+    .filter((w) => w.ownerUserId === customer.userId)
+    .map(sanitizeWidget);
+  sendJson(res, 200, { ok: true, templates: templates.CATALOG, claims: out, widgets });
+}
+
+async function handleTemplateAction(req, res, templateId, action) {
+  const customer = requireCustomer(req, res);
+  if (!customer) return;
+  const ent = accounts.entitlementResponse(customer.userId);
+  if (!ent.entitled) {
+    sendJson(res, 402, {
+      blocked: true, reason: ent.reason,
+      subscription: accounts.publicSubscription(ent.subscription), renewUrl: '/dashboard',
+    });
+    return;
+  }
+  if (!templates.find(templateId)) { sendJson(res, 404, { error: 'unknown template' }); return; }
+
+  if (action === 'claim') {
+    const result = await templates.claim(customer.userId, templateId, TEMPLATE_PATHS.claimsFile);
+    if (result.error) { sendJson(res, 400, { error: result.error }); return; }
+    log('info', 'templates.claimed', { userId: customer.userId, templateId, already: result.alreadyClaimed });
+    sendJson(res, 200, { ok: true, alreadyClaimed: result.alreadyClaimed, record: result.record });
+    return;
+  }
+
+  // apply: verify the widget belongs to this customer before storing the claim.
+  let parsed;
+  try {
+    const raw = await readBody(req, BODY_LIMIT);
+    parsed = raw.trim() ? JSON.parse(raw) : {};
+  } catch (err) { sendJson(res, err.status === 413 ? 413 : 400, { error: 'invalid JSON body' }); return; }
+  const widgetId = parsed && parsed.widgetId;
+  const owned = analytics.latestWidgets(analytics.readJsonl(ANALYTICS_PATHS.widgetsFile))
+    .some((w) => w.id === widgetId && w.ownerUserId === customer.userId);
+  if (!owned) { sendJson(res, 403, { error: 'widget not found for this account' }); return; }
+  const result = await templates.apply(customer.userId, templateId, widgetId, TEMPLATE_PATHS.claimsFile);
+  if (result.error) {
+    sendJson(res, result.error === 'claim the template first' ? 409 : 400, { error: result.error });
+    return;
+  }
+  const template = templates.find(templateId);
+  const snippet = templates.buildSnippet(template, `http://${HOST}:${PORT}`, widgetId, 'ROTATE_TO_GET_KEY');
+  log('info', 'templates.applied', { userId: customer.userId, templateId, widgetId });
+  sendJson(res, 200, { ok: true, record: result.record, template: { id: template.id, name: template.name }, snippet });
+}
+
+/** GET gate for customer-only dashboard screens. */
+function handleCustomerScreen(req, res, title, renderer) {
+  if (req.method !== 'GET') { sendJson(res, 405, { error: 'method not allowed' }); return; }
+  if (!getAuthSession(req)) {
+    res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(ui.shell({
+      title: title + ' — sign in required',
+      body: '<section class="ui-card"><h1 style="font-size:1.6rem">Sign in required</h1>' +
+        '<p class="muted">This is a customer dashboard screen. <a href="/login">Sign in</a> or <a href="/signup">create an account</a>.</p></section>',
+    }));
+    return;
+  }
+  res.setHeader('Cache-Control', 'no-store');
+  sendText(res, 200, renderer(), 'text/html; charset=utf-8');
 }
 
 function adminAccess(req, url) {
@@ -2351,7 +2940,7 @@ const server = http.createServer((req, res) => {
 
   // Customer dashboard (temporary shared-token access). The HTML route is
   // gated: 401 + login page when unauthenticated, shell when signed in.
-  if (pathname === '/dashboard/analytics' && req.method === 'GET') {
+  if ((pathname === '/dashboard' || pathname === '/dashboard/analytics') && req.method === 'GET') {
     handleDashboardPage(req, res);
     return;
   }
@@ -2378,11 +2967,46 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  // Customer accounts, fake checkout, entitlements, subscription management.
-  if (pathname === '/marketing' && req.method === 'GET') {
-    handleMarketing(req, res);
+  // Templates / library / settings: customer-only screens and API.
+  if (pathname === '/dashboard/templates' && req.method === 'GET') {
+    handleCustomerScreen(req, res, 'Widget templates', () => renderTemplatesPageHtml('templates'));
     return;
   }
+  if (pathname === '/dashboard/library' && req.method === 'GET') {
+    handleCustomerScreen(req, res, 'Your library', () => renderTemplatesPageHtml('library'));
+    return;
+  }
+  if (pathname === '/dashboard/settings' && req.method === 'GET') {
+    handleCustomerScreen(req, res, 'Dashboard settings', renderCustomerSettingsHtml);
+    return;
+  }
+  if (pathname === '/dashboard/api/templates' && req.method === 'GET') {
+    handleTemplatesList(req, res);
+    return;
+  }
+  const templateMatch = req.method === 'POST' && /^\/dashboard\/api\/templates\/([^/]+)\/(claim|apply)$/.exec(pathname);
+  if (templateMatch) {
+    handleTemplateAction(req, res, decodeURIComponent(templateMatch[1]), templateMatch[2]);
+    return;
+  }
+
+  // Public React pages (served from the committed build in public/app), with
+  // the server-rendered HTML as a no-build fallback.
+  if (pathname.startsWith('/app/')) { servePublicAppAsset(req, res, pathname); return; }
+  if (pathname === '/pricing' && req.method === 'GET') {
+    if (!servePublicApp(req, res)) sendText(res, 200, renderPricingHtml(), 'text/html; charset=utf-8');
+    return;
+  }
+  if (pathname === '/marketing' && req.method === 'GET') {
+    if (!servePublicApp(req, res)) handleMarketing(req, res);
+    return;
+  }
+  if (req.method === 'GET' && (pathname === '/login' || pathname === '/signup')) {
+    if (!servePublicApp(req, res)) sendText(res, 200, renderAuthHtml(pathname === '/signup' ? 'signup' : 'login'), 'text/html; charset=utf-8');
+    return;
+  }
+
+  // Customer accounts, fake checkout, entitlements, subscription management.
   if (pathname === '/auth/signup' && req.method === 'POST') { handleAuthSignup(req, res); return; }
   if (pathname === '/auth/login' && req.method === 'POST') { handleAuthLogin(req, res); return; }
   if (pathname === '/auth/logout' && req.method === 'POST') { handleAuthLogout(req, res); return; }
@@ -2395,20 +3019,9 @@ const server = http.createServer((req, res) => {
   if (pathname === '/api/widgets' && req.method === 'POST') { handleCustomerCreateWidget(req, res); return; }
 
   if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
-    sendText(
-      res,
-      200,
-      'Backend is running.\n\n' +
-        '  GET  /health     config summary\n' +
-        '  GET  /metrics    request/latency/model/feedback counters\n' +
-        '  GET  /admin/analytics  local-only observability dashboard\n' +
-        '  GET  /admin/settings   local-only configuration summary\n' +
-        '  GET  /widget.js  the embeddable widget\n' +
-        '  POST /api/chat   chat endpoint (SSE when Accept: text/event-stream)\n' +
-        '  POST /api/suggest   starter questions\n' +
-        '  POST /api/feedback  answer feedback\n\n' +
-        'The demo pages are served separately by demo-server.js on port 8080.\n',
-    );
+    // The public entry point is the product page, not a plain-text route dump.
+    // The machine-readable route list still lives at /health.
+    if (!servePublicApp(req, res)) sendText(res, 200, renderMarketingHtml(), 'text/html; charset=utf-8');
     return;
   }
 

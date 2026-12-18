@@ -17,6 +17,102 @@ Satisfies **Assignment 3: Web Widget AI Chatbot with Page Awareness**.
 - **Two demo pages** on two different origins, proving the embed is genuinely
   cross-origin: a shopping page and a long-form article.
 
+## Orientation (read this first)
+
+**Design.** All server-rendered screens share the dark grass-green visual
+system in `lib/ui.js` (background `#0D1C13`, cards `#15261A`, accent `#73D58C`,
+light text `#F3F7F1`). The public product and pricing pages are composed in
+`lib/marketing.js` — hero, layered widget showcase, alternating features,
+integration strip, guides, FAQ and closing CTA — with restrained scroll
+reveals that collapse to static content under `prefers-reduced-motion`. The
+operator console in `lib/admin.js` uses the same palette but stays separate
+from the customer dashboard. The embedded widget keeps its own grayscale
+themes so host-page CSS cannot restyle it.
+
+**Run it**
+
+Windows: double-click `start.bat`. It reads `PORT`/`DEMO_PORT`/`HOST` from `.env`
+and prints the actual URLs. Set `START_DEMO=0` in `.env` to skip the demo server.
+It does not open a browser.
+
+```bash
+cp .env.example .env      # then fill in the values you need
+node server.js            # backend + public product pages + customer/admin screens
+node demo-server.js       # the two demo pages (optional)
+```
+
+There is nothing to `npm install` to run it (zero runtime dependencies, Node
+18+); the React public pages are prebuilt under `public/app/`. Stop either
+server with Ctrl+C in its window (or close its `cmd /k` window started by `start.bat`).
+
+**Screen / page map**
+
+| Path | Purpose | Access |
+| --- | --- | --- |
+| `/` (alias `/marketing`) | Public product page: hero, what it does, embed, live demo preview, pricing, FAQ | public |
+| `/pricing` | Plans and a single Get started / Subscribe CTA | public |
+| `/login`, `/signup` | Customer auth (posts to `/auth/login`, `/auth/signup`) | public |
+| `/dashboard` (alias `/dashboard/analytics`) | Customer home: subscription status, embed snippet, analytics | customer session, or legacy platform token |
+| `/dashboard/templates` | Template catalog: claim presets, apply to a widget | customer session + active subscription |
+| `/dashboard/library` | Claimed/applied templates and their snippets | customer session + active subscription |
+| `/dashboard/settings` | Subscription management and widget creation | customer session |
+| `/admin/analytics`, `/admin/settings`, `/admin/trace` | Platform operator console (labeled) | loopback-only or `ADMIN_TOKEN` |
+| `/widget.js` | The embeddable widget | public |
+| `/health`, `/metrics` | Config + counters | public |
+
+Flow: product page → `/pricing` → `/signup` or `/login` → `/dashboard`.
+Claiming a template at `/dashboard/templates` is one-time and idempotent
+(repeat clicks show "In library"). Applying stores the widget id and returns a
+snippet with `data-theme`, `data-greeting` and `data-prompts` presets; widget
+rows and embed keys are never modified or revealed.
+
+**Minimum env vars**
+
+- `GEMINI_API_KEY` &mdash; real AI answers (without it, replies come from the offline keyword fallback).
+- `ANALYTICS_MODE=demo` (or `live`) &mdash; turns on the dashboard and event logging. `off` is the default; `/dashboard` then explains what to set instead of erroring.
+- `ADMIN_TOKEN` &mdash; gates platform admin when not on loopback (also used to register widgets).
+- Optional: `ANALYTICS_HMAC_SECRET` (stable hashes across restarts), `ANALYTICS_DIR`, `TEMPLATES_DIR`, `WIDGET_ADMIN_TOKEN`, `ALLOWED_ORIGINS`, `AUTH_*`, `DASHBOARD_*`, `DEMO_PORT`, `START_DEMO`. See `.env.example`.
+
+**Entitlement gating.** `getEntitlement()` in `lib/accounts-store.js` is the single
+gate: `active`/`trialing` with `currentPeriodEnd` in the future, unless canceled.
+It protects customer analytics summaries, live customer embeds, and the
+templates/library APIs. Blocked responses are HTTP 402 with `reason` and
+`renewUrl`; the UI shows an explicit renew/subscribe panel. Platform admin and
+legacy token dashboard access are deliberately separate and are NOT gated by a
+customer subscription.
+
+**Where data lives** (append-only JSONL under `data/`, gitignored)
+
+- `data/users.jsonl` &mdash; accounts (scrypt hashes only)
+- `data/subscriptions.jsonl` &mdash; subscriptions, last row wins
+- `data/widgets.jsonl` &mdash; widget registry (embed/owner keys stored hashed)
+- `data/analytics-events.jsonl` &mdash; per-request events (no message text, no IPs)
+- `data/template-claims.jsonl` &mdash; one-time template claims + applied widget ids
+- `data/feedback.jsonl` &mdash; feedback ratings + redacted comments
+- `data/response-cache.json` &mdash; cached replies
+
+**Testing with seeded data.** The analytics integration, auth and template tests
+seed their own data through the API and run against temporary directories, so
+they need no fixture files:
+
+```bash
+npm test                                   # unit + gemini + analytics + templates
+npm run test:auth                          # accounts + auth integration
+npm run test:dashboard                     # Playwright: admin/owner dashboard
+npm run test:dashboard:customer            # Playwright: customer signup/paywall
+python test-widget.py --offline            # browser + axe, no AI quota
+```
+
+Pre-existing: the three origin-probe checks in `test-widget.py` fail when
+`ALLOWED_ORIGINS` is unset or `*` (the server then allows every Origin). Set
+`ALLOWED_ORIGINS` to the demo origin to make them pass; this is a test setup
+issue, not a refactor regression.
+
+**Temporary vs production-ready**
+
+- Production-shaped: the widget embed, page extraction, prompt-injection defences, PII redaction, SSE streaming, model fallback, scrypt auth with HttpOnly/SameSite sessions and CSRF, analytics hashing/retention, one-time template claims.
+- Demo/temporary: **checkout and payment are fake** (no card, no charge); the platform admin uses a **shared token** rather than SSO; sessions are in-memory and reset on restart; JSONL files are not a transactional database; template previews are illustrative, not a visual editor.
+
 ## Demo
 
 Short screen recordings are kept in `docs/` (documentation assets only; the app
@@ -32,10 +128,11 @@ never loads them):
 If the GIFs are missing, record them from the two demo pages with any screen
 capture tool and drop them into `docs/`.
 
-## Zero dependencies
+## Zero dependencies at runtime
 
-There is nothing to `npm install`. The backend uses `node:http`, `node:fs` and
-the global `fetch`. The only requirement is **Node 18+** (tested on v24).
+There is nothing to `npm install` to run the app. The backend uses `node:http`,
+`node:fs` and the global `fetch`. The only requirement is **Node 18+**
+(tested on v24).
 
 ```bash
 node server.js
@@ -43,6 +140,29 @@ node server.js
 
 This means the project runs on a machine with no network access. The AI call
 itself obviously still needs one.
+
+### Public pages (React) and the build trade-off
+
+The public presentation pages (`/`, `/marketing`, `/pricing`, `/login`,
+`/signup`) are a small React app under `web/`. Its **built output is committed**
+to `public/app/`, so the Node server serves it with no install and no build at
+runtime, and the pages stay fully offline: every asset is same-origin under
+`/app/` and there are no CDN scripts. The embedded widget (`public/widget.js`)
+is untouched vanilla JS, and `/dashboard`, `/admin/*` and all APIs stay outside
+React.
+
+Rebuild only if you change `web/`:
+
+```bash
+npm install          # dev toolchain only: react, react-dom, esbuild
+npm run build:web    # regenerates web/src/styles.css, then bundles to public/app
+```
+
+`web/src/styles.css` is generated from `lib/ui.js` + `lib/marketing.js`, so the
+React pages share the exact design tokens. `node_modules/` and the lockfile are
+gitignored. If `public/app/index.html` is missing, the server falls back to the
+original server-rendered HTML (`lib/marketing.js`), so a clean checkout still
+works without the build.
 
 ---
 
@@ -102,9 +222,14 @@ Click the chat button in the bottom-right corner.
 ```bash
 node test-units.js              # checks, no network or server needed
 node test-gemini.js             # Gemini inlineData + fallback, fetch is mocked
+python test-public-react.py     # React public pages: routes, auth redirects, axe, overflow, reduced motion
 python test-widget.py --offline # browser + axe, no AI quota (live AI checks skipped)
 python test-widget.py           # full suite: live AI + browser + axe
 ```
+
+`npm test` runs the Node unit/integration groups; `npm run test:public`,
+`npm run test:dashboard` and `npm run test:dashboard:customer` run the browser
+suites.
 
 The runner prints a pass/fail/skip summary; the exact counts vary with mode and
 whether the axe CDN is reachable.

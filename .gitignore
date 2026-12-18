@@ -18,6 +18,11 @@
 # Local feedback submissions written by /api/feedback
 data/
 
+# Dev-only frontend toolchain (React/Vite). The built public pages are
+# committed under public/app so runtime needs no install or build step.
+node_modules/
+package-lock.json
+
 # Test screenshots
 screenshot-*.png
 
