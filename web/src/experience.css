@@ -6,6 +6,27 @@
   --ease-out: cubic-bezier(.2, .7, .2, 1);
 }
 
+/* ---------------- responsive polish ---------------- */
+/* Long words/URLs must never widen an editorial column. */
+body, h1, h2, h3, h4, p, li, .ed-mono, .ed-code { overflow-wrap: break-word; }
+.ui-code, pre.code, .ed-band .code { overflow-wrap: anywhere; }
+
+/* Very large screens: keep the nav aligned with the 1220px content column
+   instead of pinning it to the viewport edges. */
+@media (min-width: 1240px) {
+  .ui-nav {
+    padding-left: max(2.6rem, calc((100vw - 1220px) / 2));
+    padding-right: max(2.6rem, calc((100vw - 1220px) / 2));
+  }
+}
+
+/* Comfortable touch targets on small screens (nav + editorial links). */
+@media (max-width: 760px) {
+  .ui-nav-links a, .ui-nav-actions .ui-btn, .ui-brand { min-height: 44px; }
+  .ed-links a, .ed-row, .ed-faq summary { min-height: 44px; }
+  .ed-btn, .ui-btn { min-height: 44px; }
+}
+
 /* ---------------- atmosphere ---------------- */
 body {
   background-color: var(--ui-bg);

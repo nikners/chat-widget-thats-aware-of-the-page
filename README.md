@@ -35,6 +35,19 @@ Windows: double-click `start.bat`. It reads `PORT`/`DEMO_PORT`/`HOST` from `.env
 and prints the actual URLs. Set `START_DEMO=0` in `.env` to skip the demo server.
 It does not open a browser.
 
+`start.bat` also makes the first run usable without extra setup, applying each
+value **only when neither the shell nor `.env` already sets it**:
+- `ANALYTICS_MODE=demo` (so `/dashboard` shows the sign-in page, not the setup page),
+  `ANALYTICS_DIR=./data`, `ANALYTICS_RETENTION_DAYS=90`.
+- `ADMIN_TOKEN` and `ANALYTICS_HMAC_SECRET`, generated once and persisted to the
+  gitignored `.admin-token` and `.analytics-secret` files, then reused on later
+  starts (so session/page hashes stay stable). A token from the environment or
+  `.env` always wins. The admin token is printed only on the run that generated it.
+- A short config summary (analytics mode, token source, URLs).
+
+A plain `node server.js` is unchanged: analytics stays `off` and no token is
+generated unless you set the variables yourself.
+
 ```bash
 cp .env.example .env      # then fill in the values you need
 node server.js            # backend + public product pages + customer/admin screens

@@ -1962,7 +1962,7 @@ function renderAuthHtml(mode) {
 <section class="ui-card" style="max-width:440px;margin:0 auto">
   <p class="ui-kicker">Customer account</p>
   <h1 style="font-size:1.6rem">${isSignup ? 'Create your account' : 'Sign in'}</h1>
-  <p class="muted">${isSignup ? 'Start with a free demo account. No card, no charge.' : 'Manage your subscription, embed snippet and analytics.'}</p>
+  <p class="muted">${isSignup ? 'Create your account and start with the 30-day introductory offer. No payment is collected.' : 'Manage your subscription, embed snippet and analytics.'}</p>
   <form id="auth-form" novalidate>
     <label class="ui-field" for="email"><span>Email</span>
       <input class="ui-input" id="email" name="email" type="email" autocomplete="email" required>

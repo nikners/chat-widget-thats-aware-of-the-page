@@ -39,6 +39,10 @@ append-only (email must be unique).
 
 ## Auth and sessions
 
+- **Local admin token.** `start.bat` generates a random `ADMIN_TOKEN` on first
+  run and persists it to the gitignored `.admin-token` (reused on later starts;
+  an `ADMIN_TOKEN` from the shell or `.env` wins). It is printed only on the run
+  that generated it. A plain `node server.js` does not generate one.
 - `POST /auth/signup`, `POST /auth/login`, `POST /auth/logout`, `GET /api/me`.
 - Passwords: scrypt (Node crypto) with a per-user 16-byte salt; constant-time
   compare via `crypto.timingSafeEqual`. Unknown emails run a dummy verify so

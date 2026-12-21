@@ -19,6 +19,13 @@ In `off` mode (the default) the service behaves exactly as before: no analytics
 rows are written, `GET /api/analytics/widgets/:id/summary` returns 404, and widget
 registration returns 404.
 
+**Launcher vs manual start.** `start.bat` (Windows) sets `ANALYTICS_MODE=demo`,
+`ANALYTICS_DIR=./data` and `ANALYTICS_RETENTION_DAYS=90` when neither the shell
+nor `.env` already sets them, and reuses a persisted HMAC secret from the
+gitignored `.analytics-secret`. A plain `node server.js` keeps the table's
+defaults (`off`, random per-process HMAC) unless you set the variables yourself.
+The server still reads `.env`; explicit environment variables always win.
+
 ## Widget registry (`data/widgets.jsonl`)
 
 One row per embed:

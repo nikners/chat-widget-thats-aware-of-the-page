@@ -44,13 +44,13 @@ export function Footer() {
         <div className="ed-foot-cols">
           <div>
             <h4>Page-aware chat</h4>
-            <p>A small widget that reads the page your visitor is on and answers questions about it. Zero runtime dependencies.</p>
+            <p>A page-aware AI chat widget that helps visitors understand your site's content.</p>
           </div>
           <div><h4>Product</h4><a href="/marketing">Overview</a><a href="/pricing">Pricing</a><a href="/dashboard/templates">Templates</a><a href="#faq">FAQ</a></div>
           <div><h4>Account</h4><a href="/login">Sign in</a><a href="/signup">Create account</a><a href="/dashboard">Dashboard</a><a href="/dashboard/settings">Settings</a></div>
-          <div><h4>Platform</h4><a href="/health">Health</a><a href="/metrics">Metrics</a><a href="/admin/analytics">Operator console</a><a href="/widget.js">widget.js</a></div>
+          <div><h4>Support</h4><a href={DEMO_URL}>Live demo</a><a href="/marketing#guides">Guides</a><a href="/marketing#faq">FAQ</a><a href="/pricing">Pricing</a></div>
         </div>
-        <div className="ed-foot-bottom"><span>Demo product · accounts, checkout and payments are simulated</span><span>No card is processed</span></div>
+        <div className="ed-foot-bottom"><span>PAGE/AWARE · 30-day introductory offer</span><span>No payment collected</span></div>
       </div>
     </footer>
   );
@@ -80,8 +80,8 @@ export function HeroAtmosphere() {
         </g>
       </svg>
       <span className="hero-tag hero-tag--a"><i />Page context</span>
-      <span className="hero-tag hero-tag--b"><i />SSE stream</span>
-      <span className="hero-tag hero-tag--c"><i />Shadow DOM</span>
+      <span className="hero-tag hero-tag--b"><i />Live answers</span>
+      <span className="hero-tag hero-tag--c"><i />Embed anywhere</span>
     </div>
   );
 }
@@ -159,7 +159,7 @@ export function Showcase() {
           </svg>
           <div className="ed-panel demo-panel">
             <div className="ed-panel-head"><span className="dot" aria-hidden="true"></span>Page Assistant<span className="tag">READY</span></div>
-            <div className="ed-panel-ctx">AURA PRO · 4,034 CHARS EXTRACTED</div>
+            <div className="ed-panel-ctx">AURA PRO · PAGE CONTEXT READY</div>
             <div className="ed-log">
               <div className="ed-bubble user demo-msg demo-msg-user">Is this good for workouts in the rain?</div>
               <div className="ed-bubble bot demo-msg demo-msg-bot">Yes for sweat and light rain. The page lists <b>IPX4</b>, a 40-hour battery and a 2-year warranty.<div className="ed-src">↳ SOURCE / PRODUCT SPECIFICATIONS</div></div>
@@ -169,7 +169,7 @@ export function Showcase() {
         </div>
       </div>
       <figcaption className="ed-figcaption">
-        <span>↳ Illustrative view of the real widget. Functionality unchanged.</span>
+        <span>↳ The widget answering a question about the page it is embedded on.</span>
         <a href={DEMO_URL}>Open the live demo →</a>
       </figcaption>
     </figure>
