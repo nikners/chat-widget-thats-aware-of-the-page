@@ -113,9 +113,12 @@ def main():
             check("unauth hides app view", page.is_visible("#view-app") == False)
             check("unauth has no widget options", page.locator(f'#widget-select option[value="{widget1}"]').count() == 0)
 
-            # --- admin login via UI ---
-            page.fill("#token", ADMIN)
-            page.click("#login-form button[type=submit]")
+            # --- admin login via the dashboard session API ---
+            # The customer UI no longer shows a token field; platform tokens are
+            # for /admin/* and for this legacy dashboard session endpoint.
+            check("no admin token field in customer UI", page.locator("#login-form").count() == 0)
+            page.request.post("/dashboard/api/session", data={"token": ADMIN})
+            page.reload(wait_until="domcontentloaded")
             page.wait_for_selector("#view-app:not(.hidden)", timeout=8000)
             page.wait_for_function("document.querySelectorAll('#widget-select option').length >= 2", timeout=8000)
             check("admin login reveals app view", page.is_visible("#view-app"))
@@ -225,8 +228,8 @@ def main():
             owner_api.delete("/dashboard/api/session")
             owner_page.goto("/dashboard/analytics", wait_until="domcontentloaded")
             owner_page.wait_for_selector("#view-login:not(.hidden)", timeout=8000)
-            owner_page.fill("#token", w1["ownerToken"])
-            owner_page.click("#login-form button[type=submit]")
+            owner_page.request.post("/dashboard/api/session", data={"token": w1["ownerToken"]})
+            owner_page.reload(wait_until="domcontentloaded")
             owner_page.wait_for_selector("#view-app:not(.hidden)", timeout=8000)
             owner_page.wait_for_function("document.querySelectorAll('#widget-select option').length === 1", timeout=8000)
             check("owner UI sees one widget", owner_page.locator("#widget-select option").count() == 1)

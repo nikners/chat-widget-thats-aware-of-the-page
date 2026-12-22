@@ -140,6 +140,39 @@ async function main() {
     check('library page renders', libraryPage.status === 200 && String(libraryPage.body).includes('Your library'));
     const settingsPage = await request(PORT, 'GET', '/dashboard/settings', null, { cookie });
     check('settings page renders', settingsPage.status === 200 && String(settingsPage.body).includes('Settings'));
+
+    // --- layouts reuse the same claim store ---
+    check('layouts are listed', Array.isArray(list.body.layouts) && list.body.layouts.length >= 2);
+    const layoutClaim = await request(PORT, 'POST', '/dashboard/api/templates/layout-split/claim', {}, { cookie, csrf });
+    check('layout claim succeeds', layoutClaim.status === 200 && layoutClaim.body.ok);
+    const layoutRepeat = await request(PORT, 'POST', '/dashboard/api/templates/layout-split/claim', {}, { cookie, csrf });
+    check('layout claim is idempotent', layoutRepeat.body.alreadyClaimed === true);
+    const layoutApply = await request(PORT, 'POST', '/dashboard/api/templates/layout-split/apply', { widgetId: created.body.widget.id }, { cookie, csrf });
+    check('layout apply succeeds', layoutApply.status === 200 && layoutApply.body.ok);
+
+    // --- per-widget customization ---
+    const settingsGet = await request(PORT, 'GET', '/dashboard/api/widgets/' + created.body.widget.id + '/settings', null, { cookie });
+    check('widget settings load defaults', settingsGet.status === 200 && settingsGet.body.settings.position === 'bottom-right');
+    const settingsSave = await request(PORT, 'POST', '/dashboard/api/widgets/' + created.body.widget.id + '/settings',
+      { brand: 'Aura', theme: 'dark', position: 'bottom-left', colors: { accent: '#123456' } }, { cookie, csrf });
+    check('widget settings save', settingsSave.status === 200 && settingsSave.body.settings.brand === 'Aura');
+    const snip = settingsSave.body.snippet || '';
+    check('snippet reflects customization',
+      snip.includes('data-brand="Aura"') && snip.includes('data-position="bottom-left"') && snip.includes('data-color-accent="#123456"'), snip);
+    const settingsAgain = await request(PORT, 'GET', '/dashboard/api/widgets/' + created.body.widget.id + '/settings', null, { cookie });
+    check('widget settings persist', settingsAgain.body.settings.position === 'bottom-left');
+    const badColor = await request(PORT, 'POST', '/dashboard/api/widgets/' + created.body.widget.id + '/settings', { colors: { accent: 'red' } }, { cookie, csrf });
+    check('invalid colour rejected', badColor.status === 400);
+
+    // --- sidebar + subpages + removed token form ---
+    const dashPage = await request(PORT, 'GET', '/dashboard', null, { cookie });
+    const dashHtml = String(dashPage.body);
+    check('dashboard has sidebar', dashHtml.includes('dash-side') && dashHtml.includes('/dashboard/customize/colors'));
+    check('admin token form removed from customer dashboard', !dashHtml.includes('id="login-form"') && !dashHtml.includes('Platform access'));
+    for (const sub of ['/dashboard/layouts', '/dashboard/customize/text', '/dashboard/customize/position', '/dashboard/customize/theme', '/dashboard/customize/colors']) {
+      const pageRes = await request(PORT, 'GET', sub, null, { cookie });
+      check('subpage renders ' + sub, pageRes.status === 200 && String(pageRes.body).includes('dash-side'));
+    }
   } finally {
     child.kill();
     fs.rmSync(tmp, { recursive: true, force: true });

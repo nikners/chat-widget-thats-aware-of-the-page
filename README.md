@@ -65,19 +65,24 @@ server with Ctrl+C in its window (or close its `cmd /k` window started by `start
 | `/` (alias `/marketing`) | Public product page: hero, what it does, embed, live demo preview, pricing, FAQ | public |
 | `/pricing` | Plans and a single Get started / Subscribe CTA | public |
 | `/login`, `/signup` | Customer auth (posts to `/auth/login`, `/auth/signup`) | public |
-| `/dashboard` (alias `/dashboard/analytics`) | Customer home: subscription status, embed snippet, analytics | customer session, or legacy platform token |
-| `/dashboard/templates` | Template catalog: claim presets, apply to a widget | customer session + active subscription |
-| `/dashboard/library` | Claimed/applied templates and their snippets | customer session + active subscription |
+| `/dashboard` (alias `/dashboard/analytics`) | Customer home with the sidebar: subscription status, embed snippet, analytics | customer session, or legacy platform token |
+| `/dashboard/studio` | Widget Studio: one-page editor with a shared draft and a live iframe preview of the real widget | customer session + active subscription |
+| `/dashboard/templates` | Colour-template marketplace: claim presets, apply to a widget | customer session + active subscription |
+| `/dashboard/layouts` | Layout marketplace: claim once, apply from the library | customer session + active subscription |
+| `/dashboard/library` | Claimed colour templates and layouts, with applied widget | customer session + active subscription |
+| `/dashboard/customize/text`, `/position`, `/theme`, `/colors` | Per-widget customization with live preview | customer session + active subscription |
 | `/dashboard/settings` | Subscription management and widget creation | customer session |
 | `/admin/analytics`, `/admin/settings`, `/admin/trace` | Platform operator console (labeled) | loopback-only or `ADMIN_TOKEN` |
 | `/widget.js` | The embeddable widget | public |
 | `/health`, `/metrics` | Config + counters | public |
 
 Flow: product page → `/pricing` → `/signup` or `/login` → `/dashboard`.
-Claiming a template at `/dashboard/templates` is one-time and idempotent
-(repeat clicks show "In library"). Applying stores the widget id and returns a
-snippet with `data-theme`, `data-greeting` and `data-prompts` presets; widget
-rows and embed keys are never modified or revealed.
+The dashboard has a sidebar linking every subpage. Claiming a colour template or
+layout is one-time and idempotent (repeat clicks show "In library"). Applying
+stores the widget id and returns a snippet with preset attributes; widget rows
+and embed keys are never modified or revealed. Customization (text, position,
+theme, colours) is saved per widget and reflected in the snippet's `data-*`
+options; the widget reads them at embed time.
 
 **Minimum env vars**
 
@@ -100,7 +105,8 @@ customer subscription.
 - `data/subscriptions.jsonl` &mdash; subscriptions, last row wins
 - `data/widgets.jsonl` &mdash; widget registry (embed/owner keys stored hashed)
 - `data/analytics-events.jsonl` &mdash; per-request events (no message text, no IPs)
-- `data/template-claims.jsonl` &mdash; one-time template claims + applied widget ids
+- `data/template-claims.jsonl` &mdash; one-time colour/layout claims + applied widget ids
+- `data/widget-settings.jsonl` &mdash; per-widget customization (text, position, theme, colours), last row wins
 - `data/feedback.jsonl` &mdash; feedback ratings + redacted comments
 - `data/response-cache.json` &mdash; cached replies
 

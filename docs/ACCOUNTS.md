@@ -143,6 +143,27 @@ until then). Gating points:
   Rows are append-only with last-row-wins per `(userId, templateId)`. No existing
   store changes shape; embed keys remain hash-only and are never returned.
 
+### Dashboard sidebar and customization
+
+The customer dashboard has a sidebar linking: Overview, Colour templates,
+Layouts, Library, Text & labels, Position, Theme, Colours, Analytics, Settings.
+
+- `/dashboard/layouts` is a second marketplace over the same claim rows: layout
+  ids are just other `templateId` values in `template-claims.jsonl`, so there is
+  no new store or schema for layouts.
+- `/dashboard/customize/{text,position,theme,colors}` edit one widget's
+  appearance with a live preview.
+- `GET|POST /dashboard/api/widgets/:id/settings` requires a customer session,
+  an active subscription and ownership of the widget (401/402/403 otherwise).
+- Storage: `data/widget-settings.jsonl`, append-only, last row wins per widget.
+  This is **additive**: existing widget rows, embed keys and analytics rows are
+  untouched. It was required to make customization persist per widget.
+- The embed snippet carries the settings as `data-*` options (`data-brand`,
+  `data-theme`, `data-position`, `data-color-*`, …) which the widget reads.
+- The admin-token sign-in was removed from the customer login. Platform tokens
+  are used at `/admin/*` (and the legacy `/dashboard/api/session` endpoint),
+  never in the customer-facing form.
+
 ## JSONL choice and migration
 
 Stores are append-only JSONL (`data/*.jsonl`) for zero dependencies, easy

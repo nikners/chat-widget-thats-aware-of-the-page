@@ -72,9 +72,11 @@
     feedbackEndpoint: '/api/feedback',
     maxHistory: 10,
     storageKey: 'ai_chat_session_v1',
-    brand: 'BOLD',
-    tagline: 'Page Assistant',
-    position: 'bottom-right',
+    brand: scriptOption('brand', 'BOLD'),
+    tagline: scriptOption('tagline', 'Page Assistant'),
+    position: scriptOption('position', 'bottom-right'),
+    placeholder: scriptOption('placeholder', 'Ask about this page...'),
+    sendLabel: scriptOption('send-label', 'Send message'),
     // Optional embed preset, used by dashboard templates. A visitor can still
     // switch themes; the saved preference wins on the next load unless the
     // embed explicitly pins a theme here.
@@ -82,7 +84,7 @@
     // Single greeting, still overridable with data-greeting.
     greeting: scriptOption(
       'greeting',
-      'Hi! I can see this page, so ask me anything about it.'
+      scriptOption('welcome', 'Hi! I can see this page, so ask me anything about it.')
     ),
     // Rotation pool for the empty-history open. Each open picks a random line,
     // so the panel does not read like a canned script on repeat visits.
@@ -1056,8 +1058,24 @@
   host.id = 'ai-chat-widget-root';
   host.style.position = 'fixed';
   host.style.zIndex = '2147483000';
-  host.style.right = '20px';
-  host.style.bottom = '20px';
+  // Launcher corner. The panel opens away from the nearest edge.
+  var POSITIONS = ['bottom-right', 'bottom-left', 'top-right', 'top-left'];
+  var position = POSITIONS.indexOf(CONFIG.position) !== -1 ? CONFIG.position : 'bottom-right';
+  host.setAttribute('data-position', position);
+  if (position.indexOf('left') !== -1) host.style.left = '20px';
+  else host.style.right = '20px';
+  if (position.indexOf('top') === 0) host.style.top = '20px';
+  else host.style.bottom = '20px';
+  // Optional colour overrides from data-color-* (dashboard customization).
+  var COLOR_VARS = {
+    background: '--pw-bg', accent: '--pw-accent', text: '--pw-text',
+    button: '--pw-user-bubble', bubble: '--pw-bot-bubble',
+  };
+  var HEX_COLOUR = /^#[0-9a-fA-F]{6}$/;
+  Object.keys(COLOR_VARS).forEach(function (name) {
+    var value = scriptOption('color-' + name, '');
+    if (HEX_COLOUR.test(value)) host.style.setProperty(COLOR_VARS[name], value);
+  });
   (document.body || document.documentElement).appendChild(host);
 
   var shadow = host.attachShadow({ mode: 'open' });
@@ -1226,6 +1244,11 @@
     /* --- panel ------------------------------------------------------ */
     '.pw-panel {',
     '  position: absolute; right: 0; bottom: 68px; width: 380px;',
+    /* Panel opens away from the launcher's corner. */
+    ':host([data-position^="top"]) .pw-panel { top: 68px; bottom: auto; }',
+    ':host([data-position$="left"]) .pw-panel { left: 0; right: auto; }',
+    ':host([data-position^="top"]) .pw-tip { top: 4.5rem; bottom: auto; }',
+    ':host([data-position^="top"]) .pw-jump { top: 4.4rem; bottom: auto; }',
     '  max-width: calc(100vw - 32px); height: 560px;',
     '  max-height: calc(100vh - 120px);',
     '  background: var(--pw-bg); border-radius: 0; box-shadow: none;',
@@ -1649,8 +1672,8 @@
         '<span class="pw-selected" hidden><span class="pw-selected-text"></span><button class="pw-selected-remove" type="button" aria-label="Remove selected page context">&times;</button></span>' +
       '</div>' +
       '<div class="pw-inputrow">' +
-        '<textarea id="pw-input" class="pw-input" rows="1" placeholder="Ask about this page..." aria-label="Message" aria-describedby="pw-note" aria-keyshortcuts="Enter"></textarea>' +
-        '<button class="pw-send" type="button" aria-label="Send message">' + SVG_SEND + '</button>' +
+        '<textarea id="pw-input" class="pw-input" rows="1" placeholder="' + escapeHtml(CONFIG.placeholder) + '" aria-label="Message" aria-describedby="pw-note" aria-keyshortcuts="Enter"></textarea>' +
+        '<button class="pw-send" type="button" aria-label="' + escapeHtml(CONFIG.sendLabel) + '">' + SVG_SEND + '</button>' +
       '</div>' +
       '<p class="pw-note" id="pw-note">Page content is sent to the AI service for context. Not stored server-side.</p>' +
     '</section>';

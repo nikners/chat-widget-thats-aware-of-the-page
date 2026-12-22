@@ -53,6 +53,9 @@ const analytics = require('./lib/analytics-store');
 const dashboard = require('./lib/dashboard');
 const accounts = require('./lib/accounts-store');
 const templates = require('./lib/templates');
+const dashNav = require('./lib/dash-nav');
+const studio = require('./lib/studio');
+const widgetSettings = require('./lib/widget-settings');
 const marketing = require('./lib/marketing');
 
 // Load .env before anything reads process.env.
@@ -120,6 +123,8 @@ const WIDGET_ADMIN_TOKEN = (process.env.WIDGET_ADMIN_TOKEN || '').trim();
 const TEMPLATE_PATHS = templates.defaultPaths(
   process.env.TEMPLATES_DIR ? path.resolve(__dirname, process.env.TEMPLATES_DIR) : null
 );
+// Per-widget appearance settings: additive JSONL beside the template claims.
+const WIDGET_SETTINGS_FILE = path.join(path.dirname(TEMPLATE_PATHS.claimsFile), 'widget-settings.jsonl');
 // Used only to print the correct live-demo link on the public page.
 const DEMO_PORT = num(process.env.DEMO_PORT, 8080);
 const DEMO_HOST = process.env.DEMO_HOST || '127.0.0.1';
@@ -263,10 +268,14 @@ function routeKey(method, pathname) {
   if (pathname === '/dashboard/api/widgets' && method === 'GET') return 'GET /dashboard/api/widgets';
   if (pathname.startsWith('/dashboard/api/widgets/') && pathname.endsWith('/summary') && method === 'GET') return 'GET /dashboard/api/widgets/:id/summary';
   if (pathname.endsWith('/embed-key/rotate') && method === 'POST') return 'POST /dashboard/api/widgets/:id/embed-key/rotate';
-  if (['/dashboard/templates', '/dashboard/library', '/dashboard/settings'].indexOf(pathname) !== -1 && method === 'GET') return 'GET ' + pathname;
+  if (['/dashboard/templates', '/dashboard/library', '/dashboard/settings', '/dashboard/layouts'].indexOf(pathname) !== -1 && method === 'GET') return 'GET ' + pathname;
+  if (pathname === '/dashboard/studio' && method === 'GET') return 'GET /dashboard/studio';
+  if (pathname === '/dashboard/studio/preview' && method === 'GET') return 'GET /dashboard/studio/preview';
   if (pathname === '/dashboard/api/templates' && method === 'GET') return 'GET /dashboard/api/templates';
   if (pathname.startsWith('/dashboard/api/templates/') && pathname.endsWith('/claim') && method === 'POST') return 'POST /dashboard/api/templates/:id/claim';
   if (pathname.startsWith('/dashboard/api/templates/') && pathname.endsWith('/apply') && method === 'POST') return 'POST /dashboard/api/templates/:id/apply';
+  if (/^\/dashboard\/api\/widgets\/[^/]+\/settings$/.test(pathname) && (method === 'GET' || method === 'POST')) return method + ' /dashboard/api/widgets/:id/settings';
+  if (['/dashboard/layouts', '/dashboard/customize/text', '/dashboard/customize/position', '/dashboard/customize/theme', '/dashboard/customize/colors'].indexOf(pathname) !== -1 && method === 'GET') return 'GET ' + pathname;
   if (pathname === '/marketing' && method === 'GET') return 'GET /marketing';
   if (pathname === '/pricing' && method === 'GET') return 'GET /pricing';
   if ((pathname === '/login' || pathname === '/signup') && method === 'GET') return 'GET ' + pathname;
@@ -2073,46 +2082,99 @@ ADMIN_TOKEN=replace-with-a-long-random-token</pre>
  * level; entitlement decides whether claim/apply controls are enabled. A blocked
  * user still sees the catalog and an explicit renew state.
  */
+/* Miniature widget previews for the template/layout marketplaces. */
+const TEMPLATE_PREVIEW_CSS = `
+.tpl-preview { border-radius:10px; overflow:hidden; border:1px solid var(--ui-border); min-height:158px;
+  display:flex; flex-direction:column; font-size:.72rem; }
+.tpl-head { display:flex; align-items:center; gap:.4rem; padding:.45rem .6rem; border-bottom:1px solid rgba(127,127,127,.28);
+  font-family:var(--ui-mono); font-size:.55rem; letter-spacing:.08em; text-transform:uppercase; }
+.tpl-head .tpl-dot { width:7px; height:7px; border-radius:50%; flex:0 0 auto; }
+.tpl-head .tpl-status { margin-left:auto; opacity:.65; }
+.tpl-body { flex:1; padding:.6rem; display:flex; flex-direction:column; gap:.4rem; justify-content:flex-end; }
+.tpl-bubble { max-width:90%; padding:.35rem .5rem; border-radius:8px; line-height:1.35; font-size:.66rem; }
+.tpl-bubble.bot { background:rgba(127,127,127,.16); align-self:flex-start; border-bottom-left-radius:2px; }
+.tpl-bubble.user { background:var(--tpl-accent, #568C61); color:#fff; align-self:flex-end; border-bottom-right-radius:2px; }
+.tpl-input { display:flex; align-items:center; justify-content:space-between; gap:.4rem; margin:.3rem .6rem .6rem;
+  padding:.3rem .45rem; border:1px solid rgba(127,127,127,.35); border-radius:6px; font-size:.58rem; opacity:.9; }
+.tpl-input b { width:22px; height:16px; border-radius:4px; display:grid; place-items:center; color:#fff; font-size:.58rem; }
+.tpl-layout { display:grid; gap:.4rem; padding:.6rem; flex:1; }
+.tpl-layout .pg { background:rgba(127,127,127,.18); border-radius:3px; height:8px; }
+.tpl-layout .pg.short { width:62%; }
+.tpl-layout .chat { border:1px solid rgba(127,127,127,.35); border-radius:7px; padding:.4rem;
+  display:flex; flex-direction:column; gap:.28rem; }
+.tpl-layout .chat i { height:6px; border-radius:3px; background:rgba(127,127,127,.28); display:block; }
+.tpl-layout .chat i:first-child { width:72%; }
+.tpl-layout .chat i:nth-child(2) { width:52%; }
+.tpl-layout--split { grid-template-columns:1.2fr .8fr; }
+.tpl-layout--focus { grid-template-columns:1fr; justify-items:center; }
+.tpl-layout--focus .pg { width:70%; }
+.tpl-layout--focus .chat { width:80%; }
+.tpl-layout--editorial { grid-template-columns:1fr 74px; }
+.tpl-layout--editorial .chat { border-left-width:2px; }
+.tpl-layout--immersive .chat { min-height:96px; border-color:var(--tpl-accent); box-shadow:0 0 0 1px var(--tpl-accent) inset; }
+`;
+
+function renderTemplatePreview(t) {
+  const tone = t.preview.tone;
+  const panelBg = tone === 'contrast' ? '#000000' : tone === 'light' ? '#ffffff' : '#171a20';
+  const fg = tone === 'light' ? '#24372A' : '#F4F7F2';
+  const accent = ui.escapeHtml(t.preview.accent);
+  const head = `<div class="tpl-head"><span class="tpl-dot" style="background:${accent}"></span>Page Assistant<span class="tpl-status">Ready</span></div>`;
+
+  if (t.kind === 'layout') {
+    const variant = {
+      'layout-split': 'split', 'layout-focus': 'focus',
+      'layout-editorial': 'editorial', 'layout-immersive': 'immersive',
+    }[t.id] || 'split';
+    return `<div class="tpl-preview" style="background:${panelBg};color:${fg};--tpl-accent:${accent}">
+      ${head}
+      <div class="tpl-layout tpl-layout--${variant}">
+        <div><div class="pg"></div><div class="pg short" style="margin-top:.35rem"></div><div class="pg" style="margin-top:.35rem"></div></div>
+        <div class="chat"><i></i><i></i><i></i></div>
+      </div>
+    </div>`;
+  }
+
+  return `<div class="tpl-preview" style="background:${panelBg};color:${fg};--tpl-accent:${accent}">
+    ${head}
+    <div class="tpl-body">
+      <div class="tpl-bubble bot">${ui.escapeHtml(t.greeting)}</div>
+      <div class="tpl-bubble user">Summarise this page</div>
+    </div>
+    <div class="tpl-input">Ask about this page…<b style="background:${accent}">→</b></div>
+  </div>`;
+}
+
 function renderTemplatesPageHtml(kind) {
   const isLibrary = kind === 'library';
-  const active = isLibrary ? '/dashboard/library' : '/dashboard/templates';
-  const cards = templates.CATALOG.map((t) => {
-    const tone = t.preview.tone;
-    const bg = tone === 'contrast' ? '#000000' : tone === 'light' ? '#ffffff' : '#171a20';
-    const fg = tone === 'light' ? '#14171d' : '#f3f4f6';
-    return `
+  const isLayouts = kind === 'layouts';
+  const active = isLibrary ? '/dashboard/library' : isLayouts ? '/dashboard/layouts' : '/dashboard/templates';
+  const activeKey = isLibrary ? 'library' : isLayouts ? 'layouts' : 'templates';
+  const source = isLayouts ? templates.LAYOUTS : templates.CATALOG;
+  const cards = source.map((t) => `
 <article class="ui-card" data-template="${ui.escapeHtml(t.id)}">
-  <div style="background:${ui.escapeHtml(bg)};color:${ui.escapeHtml(fg)};border-radius:8px;padding:1rem;min-height:110px;display:flex;flex-direction:column;justify-content:space-between;border:1px solid var(--ui-border)">
-    <span style="font-size:.72rem;text-transform:uppercase;letter-spacing:.08em;opacity:.8">${ui.escapeHtml(t.category)}</span>
-    <strong style="font-size:1.05rem;color:${ui.escapeHtml(t.preview.accent)}">${ui.escapeHtml(t.preview.label)}</strong>
-    <span class="ui-mono" style="font-size:.72rem;opacity:.75">${ui.escapeHtml(t.theme)} theme</span>
-  </div>
-  <h3 style="margin:.9rem 0 .25rem">${ui.escapeHtml(t.name)}</h3>
-  <p class="muted" style="font-size:.88rem">${ui.escapeHtml(t.summary)}</p>
-  <p class="ui-help" style="margin:.3rem 0">${ui.escapeHtml(t.greeting)}</p>
-  <div class="ui-row" style="margin-top:.6rem">
-    <button class="ui-btn ui-btn--primary ui-claim" type="button" data-id="${ui.escapeHtml(t.id)}">Claim</button>
-    <button class="ui-btn ui-apply hidden" type="button" data-id="${ui.escapeHtml(t.id)}">Apply</button>
+  ${renderTemplatePreview(t)}
+  <p class="ui-mono" style="margin:.85rem 0 .2rem;font-size:.6rem;letter-spacing:.1em;text-transform:uppercase;color:var(--ui-muted)">${ui.escapeHtml(t.category)} &middot; ${ui.escapeHtml(t.theme)} theme</p>
+  <h3 style="margin:.1rem 0 .3rem;font-size:1.05rem">${ui.escapeHtml(t.name)}</h3>
+  <p class="muted" style="font-size:.85rem;margin:0 0 .5rem">${ui.escapeHtml(t.summary)}</p>
+  <div class="ui-row" style="margin-top:.5rem">
+    <button class="ui-btn ui-btn--primary ui-btn--sm ui-claim" type="button" data-id="${ui.escapeHtml(t.id)}">Claim</button>
+    <button class="ui-btn ui-btn--sm ui-apply hidden" type="button" data-id="${ui.escapeHtml(t.id)}">Apply</button>
     <span class="ui-badge ui-state hidden" data-id="${ui.escapeHtml(t.id)}">In library</span>
   </div>
-</article>`;
-  }).join('');
+</article>`).join('');
 
   const body = `
 <div class="ui-spread" style="margin-bottom:1.25rem">
   <div>
     <p class="ui-kicker">Customer dashboard</p>
-    <h1 style="font-size:1.7rem;margin:0">${isLibrary ? 'Your library' : 'Widget templates'}</h1>
+    <h1 style="font-size:1.7rem;margin:0">${isLibrary ? 'Your library' : isLayouts ? 'Layout designs' : 'Colour templates'}</h1>
     <p class="muted" style="margin:.3rem 0 0">${isLibrary
-      ? 'Templates you claimed, with the widget each was applied to.'
-      : 'Claim a preset once, then apply it to a widget to get a ready-made embed snippet.'}</p>
+      ? 'Colour templates and layouts you claimed, with the widget each was applied to.'
+      : isLayouts
+        ? 'Browse layout designs. Claim one once, then apply it to a widget from your library.'
+        : 'Browse colour templates. Claim one once, then apply it to a widget from your library.'}</p>
   </div>
-  <nav class="ui-row" aria-label="Dashboard sections">
-    <a class="ui-btn ui-btn--sm" href="/dashboard">Overview</a>
-    <a class="ui-btn ui-btn--sm" href="/dashboard/analytics">Analytics</a>
-    <a class="ui-btn ui-btn--sm" href="${isLibrary ? '/dashboard/templates' : '/dashboard/library'}">${isLibrary ? 'Templates' : 'Library'}</a>
-    <a class="ui-btn ui-btn--sm" href="/dashboard/settings">Settings</a>
-  </nav>
 </div>
 
 <div id="blocked" class="ui-alert ui-alert--warn hidden" role="status"></div>
@@ -2247,9 +2309,11 @@ ${isLibrary ? '<div id="library-list" class="ui-stack"></div>' : ''}
 })();`;
 
   return ui.shell({
-    title: isLibrary ? 'Your library' : 'Widget templates',
+    title: isLibrary ? 'Your library' : isLayouts ? 'Layout designs' : 'Colour templates',
     active,
-    body,
+    body: dashNav.layout(activeKey, body),
+    css: dashNav.CSS + TEMPLATE_PREVIEW_CSS,
+    mainClass: 'dash-main',
     script,
     nav: [
       { href: '/dashboard', label: 'Dashboard' },
@@ -2266,14 +2330,8 @@ function renderCustomerSettingsHtml() {
   <div>
     <p class="ui-kicker">Customer dashboard</p>
     <h1 style="font-size:1.7rem;margin:0">Settings</h1>
-    <p class="muted" style="margin:.3rem 0 0">Manage the demo subscription and create widgets.</p>
+    <p class="muted" style="margin:.3rem 0 0">Manage your subscription and create widgets.</p>
   </div>
-  <nav class="ui-row" aria-label="Dashboard sections">
-    <a class="ui-btn ui-btn--sm" href="/dashboard">Overview</a>
-    <a class="ui-btn ui-btn--sm" href="/dashboard/analytics">Analytics</a>
-    <a class="ui-btn ui-btn--sm" href="/dashboard/templates">Templates</a>
-    <a class="ui-btn ui-btn--sm" href="/dashboard/library">Library</a>
-  </nav>
 </div>
 
 <p id="notice" class="ui-alert ui-alert--info hidden" role="status" aria-live="polite"></p>
@@ -2391,7 +2449,364 @@ function renderCustomerSettingsHtml() {
   return ui.shell({
     title: 'Dashboard settings',
     active: '/dashboard/settings',
-    body,
+    body: dashNav.layout('settings', body),
+    css: dashNav.CSS,
+    mainClass: 'dash-main',
+    script,
+    nav: [
+      { href: '/dashboard', label: 'Dashboard' },
+      { href: '/marketing', label: 'Product' },
+      { href: '/pricing', label: 'Pricing' },
+    ],
+  });
+}
+
+const CUSTOMIZE_META = {
+  text: { label: 'Text & labels', key: 'text', intro: 'Widget greeting, brand, labels and placeholder.' },
+  position: { label: 'Chatbot position', key: 'position', intro: 'Where the launcher and chat panel sit on the page.' },
+  theme: { label: 'Theme', key: 'theme', intro: "Light, dark, follow the visitor's system, or high contrast." },
+  colors: { label: 'Colours', key: 'colors', intro: 'Fine-tune the widget palette. Leave a colour blank to use the theme default.' },
+};
+
+const CUSTOMIZE_CSS = `
+.cv-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,.9fr); gap:clamp(1.25rem,4vw,2.5rem); align-items:start; }
+@media (max-width: 820px) { .cv-grid { grid-template-columns:1fr; } }
+.cv-preview { position:relative; border:1px solid var(--ui-border); background:var(--ui-surface-2);
+  min-height:300px; border-radius:14px; padding:1.1rem; display:flex; align-items:flex-end; justify-content:flex-end; }
+.cv-preview[data-position="bottom-left"] { justify-content:flex-start; }
+.cv-preview[data-position="top-right"] { align-items:flex-start; justify-content:flex-end; }
+.cv-preview[data-position="top-left"] { align-items:flex-start; justify-content:flex-start; }
+.cv-bubble { width:min(310px,100%); background:var(--ui-surface); color:var(--ui-text);
+  border:1px solid var(--ui-border); border-radius:12px; padding:.95rem; box-shadow:var(--ui-shadow); }
+.cv-bubble .head { display:flex; gap:.4rem; align-items:baseline; margin-bottom:.5rem; }
+.cv-bubble .head strong { font-size:.9rem; }
+.cv-bubble .head span { font-size:.7rem; opacity:.75; }
+.cv-bubble p { margin:0 0 .7rem; font-size:.82rem; line-height:1.5; }
+.cv-input { display:flex; gap:.35rem; }
+.cv-input span { flex:1; border:1px solid var(--ui-border); border-radius:7px; padding:.4rem .55rem; font-size:.75rem; color:var(--ui-muted); }
+.cv-input button { width:34px; border:0; border-radius:7px; background:var(--ui-accent); color:var(--ui-accent-ink); cursor:default; }
+.cv-preview[data-theme="light"] .cv-bubble { background:#fff; color:#14171d; }
+.cv-preview[data-theme="dark"] .cv-bubble { background:#171a20; color:#f4f7f2; }
+.cv-preview[data-theme="contrast"] .cv-bubble { background:#000; color:#fff; border-color:#fff; }
+.cv-dot { position:absolute; right:1rem; bottom:1rem; width:44px; height:44px; border-radius:50%; background:var(--ui-accent); }
+.cv-preview[data-position="bottom-left"] .cv-dot { right:auto; left:1rem; }
+.cv-preview[data-position="top-right"] .cv-dot { bottom:auto; top:1rem; }
+.cv-preview[data-position="top-left"] .cv-dot { right:auto; left:1rem; bottom:auto; top:1rem; }
+.cv-colors { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:.9rem; }
+.cv-colors label { display:flex; align-items:center; gap:.5rem; font-size:.85rem; }
+.cv-colors input[type=color] { width:44px; height:34px; padding:0; border:1px solid var(--ui-border); background:none; }
+.cv-radio { display:grid; gap:.5rem; }
+.cv-radio label { display:flex; gap:.55rem; align-items:center; padding:.6rem .7rem; border:1px solid var(--ui-border); border-radius:8px; cursor:pointer; }
+.cv-radio label:has(input:checked) { border-color:var(--ui-accent); background:var(--ui-accent-soft); }
+/* Position: browser-window illustration with four clickable corners. */
+.pos-window { position:relative; height:260px; border:1px solid var(--ui-border); border-radius:12px; background:var(--ui-bg); overflow:hidden; }
+.pos-bar { height:30px; border-bottom:1px solid var(--ui-border); display:flex; gap:.3rem; align-items:center; padding:0 .6rem; background:var(--ui-surface); font-family:var(--ui-mono); font-size:.56rem; color:var(--ui-muted); }
+.pos-bar i { width:8px; height:8px; border-radius:50%; background:var(--ui-border-strong); }
+.pos-bar span { margin-left:.5rem; }
+.pos-hit { position:absolute; display:flex; align-items:center; gap:.4rem; cursor:pointer; padding:.5rem; border-radius:8px; transition:background-color .2s ease; }
+.pos-hit input { position:absolute; opacity:0; width:1px; height:1px; }
+.pos-launcher { width:42px; height:42px; border-radius:50%; background:var(--ui-accent); display:grid; place-items:center; color:#fff; box-shadow:var(--ui-shadow); transition:background-color .2s ease; }
+.pos-launcher::after { content:"→"; font-size:.9rem; }
+.pos-name { font-family:var(--ui-mono); font-size:.58rem; text-transform:uppercase; letter-spacing:.08em; color:var(--ui-muted); }
+.pos-hit--br { right:.4rem; bottom:.4rem; } .pos-hit--bl { left:.4rem; bottom:.4rem; }
+.pos-hit--tr { right:.4rem; top:2.4rem; } .pos-hit--tl { left:.4rem; top:2.4rem; }
+.pos-hit:has(input:checked) { background:var(--ui-accent-soft); }
+.pos-hit:has(input:checked) .pos-name { color:var(--ui-accent); }
+.pos-hit:has(input:focus-visible) { outline:2px solid var(--ui-accent); outline-offset:2px; }
+/* Theme: selectable preview cards. */
+.theme-opts { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:.7rem; }
+.theme-opt { display:flex; gap:.7rem; align-items:center; border:1px solid var(--ui-border); border-radius:10px; padding:.65rem; cursor:pointer; transition:border-color .2s ease, background-color .2s ease; }
+.theme-opt:hover { border-color:var(--ui-border-strong); }
+.theme-opt:has(input:checked) { border-color:var(--ui-accent); background:var(--ui-accent-soft); }
+.theme-opt input { accent-color:var(--ui-accent); }
+.theme-swatch { width:46px; height:40px; border-radius:8px; border:1px solid var(--ui-border); display:flex; flex-direction:column; gap:3px; justify-content:center; padding:6px; flex:0 0 auto; }
+.theme-swatch i { height:5px; border-radius:3px; background:currentColor; opacity:.4; display:block; }
+.theme-swatch--light { background:#fff; color:#24372A; }
+.theme-swatch--dark { background:#171a20; color:#F2F5EF; }
+.theme-swatch--contrast { background:#000; color:#fff; border-color:#fff; }
+.theme-swatch--system { background:linear-gradient(90deg,#fff 0 50%,#171a20 50% 100%); color:#607264; }
+.theme-name { font-size:.88rem; font-weight:600; display:flex; flex-direction:column; }
+.theme-name small { font-weight:400; color:var(--ui-muted); font-size:.72rem; }
+/* Colours: swatch + label + editable hex. */
+.cv-colour { display:grid; grid-template-columns:44px 1fr 120px; align-items:center; gap:.55rem; }
+.cv-colour label { font-size:.85rem; font-weight:600; }
+.cv-colour input[type=color] { width:44px; height:36px; padding:0; border:1px solid var(--ui-border); border-radius:6px; background:none; }
+.cv-colour .ui-input { min-height:38px; }
+@media (max-width:520px) { .cv-colour { grid-template-columns:44px 1fr; } .cv-colour .ui-input { grid-column:1 / -1; } }
+`;
+
+/** Widget customization subpage (text, position, theme or colours). */
+function renderCustomizePageHtml(section) {
+  const meta = CUSTOMIZE_META[section] || CUSTOMIZE_META.text;
+  const fields = {
+    text: `
+    <label class="ui-field" for="brand"><span>Brand name</span><input class="ui-input" id="brand" maxlength="40"></label>
+    <label class="ui-field" for="tagline"><span>Tagline</span><input class="ui-input" id="tagline" maxlength="60"></label>
+    <label class="ui-field" for="greeting"><span>Greeting</span><input class="ui-input" id="greeting" maxlength="300"></label>
+    <label class="ui-field" for="welcome"><span>Welcome message</span><textarea class="ui-input" id="welcome" rows="2" maxlength="300"></textarea></label>
+    <label class="ui-field" for="placeholder"><span>Input placeholder</span><input class="ui-input" id="placeholder" maxlength="120"></label>
+    <label class="ui-field" for="sendLabel"><span>Send button label</span><input class="ui-input" id="sendLabel" maxlength="40"></label>`,
+    position: `
+    <fieldset style="border:0;padding:0;margin:0"><legend class="ui-label">Launcher corner</legend>
+      <div class="pos-window">
+        <div class="pos-bar"><i></i><i></i><i></i><span>your-site.com</span></div>
+        <label class="pos-hit pos-hit--br"><input type="radio" name="position" value="bottom-right"><span class="pos-launcher" aria-hidden="true"></span><span class="pos-name">Bottom right</span></label>
+        <label class="pos-hit pos-hit--bl"><input type="radio" name="position" value="bottom-left"><span class="pos-launcher" aria-hidden="true"></span><span class="pos-name">Bottom left</span></label>
+        <label class="pos-hit pos-hit--tr"><input type="radio" name="position" value="top-right"><span class="pos-launcher" aria-hidden="true"></span><span class="pos-name">Top right</span></label>
+        <label class="pos-hit pos-hit--tl"><input type="radio" name="position" value="top-left"><span class="pos-launcher" aria-hidden="true"></span><span class="pos-name">Top left</span></label>
+      </div>
+      <p class="ui-help" style="margin-top:.6rem">Click a corner. The launcher in the preview moves with it.</p>
+    </fieldset>`,
+    theme: `
+    <fieldset style="border:0;padding:0;margin:0"><legend class="ui-label">Widget theme</legend>
+      <div class="theme-opts">
+        ${[
+          ['system', 'Follow system', 'Matches the visitor device'],
+          ['light', 'Light', 'Always light'],
+          ['dark', 'Dark', 'Always dark'],
+          ['contrast', 'High contrast', 'Maximum legibility'],
+        ].map(([value, name, hint]) => `<label class="theme-opt">
+          <input type="radio" name="theme" value="${value}">
+          <span class="theme-swatch theme-swatch--${value}" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span class="theme-name">${name}<small>${hint}</small></span>
+        </label>`).join('\n        ')}
+      </div>
+    </fieldset>`,
+    colors: `
+    <div class="cv-colors">
+      ${widgetSettings.COLOR_KEYS.map((key) => `<div class="cv-colour">
+        <input type="color" id="color-${key}" value="#78dc91" aria-label="${key} colour picker">
+        <label for="hex-${key}">${key[0].toUpperCase() + key.slice(1)}</label>
+        <input class="ui-input" id="hex-${key}" maxlength="7" placeholder="default" aria-label="${key} hex value">
+      </div>`).join('\n      ')}
+    </div>
+    <div class="ui-row" style="margin-top:.9rem">
+      <button class="ui-btn ui-btn--sm" type="button" id="reset-colors">Reset to theme defaults</button>
+    </div>
+    <p class="ui-help" style="margin-top:.8rem">Leave a colour blank to keep the theme default. Colours are validated as <code>#rrggbb</code>.</p>`,
+  }[section] || '';
+
+  const body = `
+<div class="ui-spread" style="margin-bottom:1.25rem">
+  <div>
+    <p class="ui-kicker">Customer dashboard</p>
+    <h1 style="font-size:1.7rem;margin:0">${ui.escapeHtml(meta.label)}</h1>
+    <p class="muted" style="margin:.3rem 0 0">${ui.escapeHtml(meta.intro)}</p>
+  </div>
+</div>
+
+<div id="blocked" class="ui-alert ui-alert--warn hidden" role="status"></div>
+<div id="notice" class="ui-alert ui-alert--info hidden" role="status" aria-live="polite"></div>
+<p class="ui-loading hidden" id="loading"><span class="ui-spinner" aria-hidden="true"></span> Loading&hellip;</p>
+
+<div class="cv-grid">
+  <section class="ui-card">
+    <label class="ui-field" for="widget-select"><span>Widget</span>
+      <select class="ui-input" id="widget-select"><option value="">Loading…</option></select></label>
+    <form id="settings-form">
+      ${fields}
+      <div class="ui-row" style="margin-top:1rem">
+        <button class="ui-btn ui-btn--primary" type="submit" id="save-btn">Save</button>
+        <button class="ui-btn" type="button" id="reset-btn">Reload saved</button>
+      </div>
+    </form>
+  </section>
+  <section>
+    <p class="ui-mono" style="font-size:.65rem;letter-spacing:.12em;text-transform:uppercase;color:var(--ui-muted);margin:0 0 .5rem">Live preview</p>
+    <div class="cv-preview" id="preview" data-position="bottom-right" data-theme="system">
+      <div class="cv-bubble" id="pv-bubble">
+        <div class="head"><strong id="pv-title">BOLD</strong><span id="pv-tagline">Page Assistant</span></div>
+        <p id="pv-greeting">Hi! Ask about this page.</p>
+        <div class="cv-input"><span id="pv-placeholder">Ask about this page...</span><button type="button" id="pv-send" aria-label="Send">→</button></div>
+      </div>
+      <span class="cv-dot" aria-hidden="true"></span>
+    </div>
+    <section class="ui-card hidden" id="snippet-card" style="margin-top:1rem">
+      <h2 style="font-size:1rem">Embed snippet</h2>
+      <pre class="ui-code" id="snippet"></pre>
+    </section>
+  </section>
+</div>`;
+
+  const script = `
+(function () {
+  'use strict';
+  var SECTION = ${JSON.stringify(section)};
+  var state = { csrf: null, entitled: false, widgetId: null, settings: null };
+  var blocked = document.getElementById('blocked');
+  var notice = document.getElementById('notice');
+  var loading = document.getElementById('loading');
+  var select = document.getElementById('widget-select');
+  var form = document.getElementById('settings-form');
+  var snippetCard = document.getElementById('snippet-card');
+  var snippetEl = document.getElementById('snippet');
+
+  function say(msg) { notice.textContent = msg; notice.classList.remove('hidden'); }
+  function api(path, opts) {
+    opts = opts || {};
+    var init = { method: opts.method || 'GET', credentials: 'same-origin', headers: {} };
+    if (opts.body) { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(opts.body); }
+    if (state.csrf && opts.method) init.headers['X-CSRF-Token'] = state.csrf;
+    return fetch(path, init).then(function (r) {
+      return r.text().then(function (t) { var d; try { d = t ? JSON.parse(t) : null; } catch (e) { d = {}; } return { status: r.status, ok: r.ok, data: d }; });
+    });
+  }
+  function setBlocked(on) {
+    state.entitled = !on;
+    if (!on) { blocked.classList.add('hidden'); return; }
+    blocked.innerHTML = '<strong>Subscription required.</strong> Customization is available with an active subscription. ' +
+      '<a href="/dashboard">Open the dashboard</a> to renew or subscribe.';
+    blocked.classList.remove('hidden');
+  }
+  function preview() {
+    var s = state.settings || {};
+    var c = s.colors || {};
+    var box = document.getElementById('preview');
+    box.setAttribute('data-position', s.position || 'bottom-right');
+    box.setAttribute('data-theme', s.theme || 'system');
+    document.getElementById('pv-title').textContent = s.brand || 'BOLD';
+    document.getElementById('pv-tagline').textContent = s.tagline || 'Page Assistant';
+    document.getElementById('pv-greeting').textContent = s.greeting || s.welcome || 'Hi! Ask about this page.';
+    document.getElementById('pv-placeholder').textContent = s.placeholder || 'Ask about this page...';
+    var bubble = document.getElementById('pv-bubble');
+    var send = document.getElementById('pv-send');
+    if (c.background) bubble.style.background = c.background;
+    if (c.text) bubble.style.color = c.text;
+    if (c.bubble) bubble.style.background = c.bubble;
+    if (c.accent) { send.style.background = c.accent; document.querySelector('.cv-dot').style.background = c.accent; }
+    if (c.button) send.style.background = c.button;
+  }
+  function fillForm() {
+    var s = state.settings || {};
+    ['brand', 'tagline', 'greeting', 'welcome', 'placeholder', 'sendLabel'].forEach(function (k) {
+      var el = document.getElementById(k);
+      if (el) el.value = s[k] || '';
+    });
+    var pos = form.querySelector('input[name=position]');
+    var th = form.querySelector('input[name=theme]');
+    form.querySelectorAll('input[name=position]').forEach(function (r) { r.checked = r.value === (s.position || 'bottom-right'); });
+    form.querySelectorAll('input[name=theme]').forEach(function (r) { r.checked = r.value === (s.theme || 'system'); });
+    widgetSettingsColorInputs(s.colors || {});
+    preview();
+  }
+  var COLOR_KEYS = ['background', 'accent', 'text', 'button', 'bubble'];
+  function widgetSettingsColorInputs(c) {
+    COLOR_KEYS.forEach(function (k) {
+      var el = document.getElementById('color-' + k);
+      var hex = document.getElementById('hex-' + k);
+      if (el) el.value = c[k] || '#78dc91';
+      if (hex) hex.value = c[k] || '';
+    });
+  }
+  function readColors() {
+    var out = {};
+    COLOR_KEYS.forEach(function (k) {
+      var hexEl = document.getElementById('hex-' + k);
+      var colEl = document.getElementById('color-' + k);
+      var hex = hexEl && hexEl.value ? hexEl.value.trim() : '';
+      if (hex) { if (/^#[0-9a-fA-F]{6}$/.test(hex)) out[k] = hex.toLowerCase(); return; }
+      if (colEl && colEl.value !== '#78dc91') out[k] = colEl.value;
+    });
+    return out;
+  }
+  function loadSettings() {
+    if (!state.widgetId) { say('Create a widget in settings first.'); return; }
+    loading.classList.remove('hidden');
+    api('/dashboard/api/widgets/' + encodeURIComponent(state.widgetId) + '/settings').then(function (r) {
+      loading.classList.add('hidden');
+      if (r.status === 402) { setBlocked(true); return; }
+      if (!r.ok) { say('Could not load settings.'); return; }
+      setBlocked(false);
+      state.settings = r.data.settings;
+      if (snippetEl) snippetEl.textContent = r.data.snippet || '';
+      fillForm();
+    });
+  }
+  function loadWidgets() {
+    return api('/dashboard/api/widgets').then(function (r) {
+      if (!r.ok) { say('Could not load widgets.'); return; }
+      var widgets = r.data.widgets || [];
+      select.innerHTML = '';
+      if (!widgets.length) { select.innerHTML = '<option value="">(no widgets yet)</option>'; return; }
+      widgets.forEach(function (w) {
+        var o = document.createElement('option'); o.value = w.id;
+        o.textContent = w.name + ' (' + w.id + ')'; select.appendChild(o);
+      });
+      state.widgetId = widgets[0].id;
+    });
+  }
+  select.addEventListener('change', function () { state.widgetId = select.value; loadSettings(); });
+  form.addEventListener('submit', function (e) {
+    e.preventDefault();
+    if (!state.entitled) { setBlocked(true); return; }
+    var s = Object.assign({}, state.settings);
+    ['brand', 'tagline', 'greeting', 'welcome', 'placeholder', 'sendLabel'].forEach(function (k) {
+      var el = document.getElementById(k); if (el) s[k] = el.value;
+    });
+    var pos = form.querySelector('input[name=position]:checked');
+    var th = form.querySelector('input[name=theme]:checked');
+    if (pos) s.position = pos.value;
+    if (th) s.theme = th.value;
+    if (SECTION === 'colors') { s.colors = readColors(); }
+    api('/dashboard/api/widgets/' + encodeURIComponent(state.widgetId) + '/settings', { method: 'POST', body: s }).then(function (r) {
+      if (r.status === 402) { setBlocked(true); return; }
+      if (!r.ok) { say((r.data && r.data.error) || 'Could not save.'); return; }
+      state.settings = r.data.settings;
+      if (snippetEl) snippetEl.textContent = r.data.snippet || '';
+      snippetCard.classList.remove('hidden');
+      say('Saved. Your embed snippet has been updated.');
+      fillForm();
+    });
+  });
+  document.getElementById('reset-btn').addEventListener('click', loadSettings);
+  var resetColors = document.getElementById('reset-colors');
+  if (resetColors) resetColors.addEventListener('click', function () {
+    COLOR_KEYS.forEach(function (k) {
+      var c = document.getElementById('color-' + k); if (c) c.value = '#78dc91';
+      var h = document.getElementById('hex-' + k); if (h) h.value = '';
+    });
+    state.settings = Object.assign({}, state.settings, { colors: {} });
+    preview();
+  });
+  COLOR_KEYS.forEach(function (k) {
+    var c = document.getElementById('color-' + k);
+    var h = document.getElementById('hex-' + k);
+    if (c && h) c.addEventListener('input', function () { h.value = c.value; });
+    if (c && h) h.addEventListener('input', function () { if (/^#[0-9a-fA-F]{6}$/.test(h.value)) c.value = h.value; });
+  });
+  form.addEventListener('input', function () {
+    var s = Object.assign({}, state.settings);
+    ['brand', 'tagline', 'greeting', 'welcome', 'placeholder', 'sendLabel'].forEach(function (k) {
+      var el = document.getElementById(k); if (el) s[k] = el.value;
+    });
+    var pos = form.querySelector('input[name=position]:checked');
+    var th = form.querySelector('input[name=theme]:checked');
+    if (pos) s.position = pos.value;
+    if (th) s.theme = th.value;
+    if (SECTION === 'colors') { s.colors = readColors(); }
+    state.settings = s; preview();
+  });
+
+  loading.classList.remove('hidden');
+  api('/dashboard/api/me').then(function (r) {
+    if (r.status === 401) { window.location.href = '/login'; return null; }
+    if (!r.ok) { say('Could not load account.'); return null; }
+    state.csrf = r.data.csrf;
+    // These are customer pages: only an entitled customer session unlocks them.
+    setBlocked(!(r.data.role === 'customer' && r.data.entitled));
+    return loadWidgets();
+  }).then(function () {
+    loading.classList.add('hidden');
+    if (state.entitled) loadSettings();
+  }).catch(function () { loading.classList.add('hidden'); say('Network error.'); });
+})();`;
+
+  return ui.shell({
+    title: meta.label + ' · Dashboard',
+    active: '/dashboard/customize/' + section,
+    body: dashNav.layout(meta.key, body),
+    css: dashNav.CSS + CUSTOMIZE_CSS,
+    mainClass: 'dash-main',
     script,
     nav: [
       { href: '/dashboard', label: 'Dashboard' },
@@ -2608,7 +3023,7 @@ function handleTemplatesList(req, res) {
   const widgets = analytics.latestWidgets(analytics.readJsonl(ANALYTICS_PATHS.widgetsFile))
     .filter((w) => w.ownerUserId === customer.userId)
     .map(sanitizeWidget);
-  sendJson(res, 200, { ok: true, templates: templates.CATALOG, claims: out, widgets });
+  sendJson(res, 200, { ok: true, templates: templates.CATALOG, layouts: templates.LAYOUTS, claims: out, widgets });
 }
 
 async function handleTemplateAction(req, res, templateId, action) {
@@ -2651,6 +3066,49 @@ async function handleTemplateAction(req, res, templateId, action) {
   const snippet = templates.buildSnippet(template, `http://${HOST}:${PORT}`, widgetId, 'ROTATE_TO_GET_KEY');
   log('info', 'templates.applied', { userId: customer.userId, templateId, widgetId });
   sendJson(res, 200, { ok: true, record: result.record, template: { id: template.id, name: template.name }, snippet });
+}
+
+/** Per-widget appearance settings: GET returns saved settings + snippet, POST saves. */
+async function handleWidgetSettings(req, res, widgetId) {
+  const customer = requireCustomer(req, res);
+  if (!customer) return;
+  const ent = accounts.entitlementResponse(customer.userId);
+  if (!ent.entitled) {
+    sendJson(res, 402, {
+      blocked: true, reason: ent.reason,
+      subscription: accounts.publicSubscription(ent.subscription), renewUrl: '/dashboard',
+    });
+    return;
+  }
+  if (!analytics.isValidWidgetId(widgetId)) { sendJson(res, 404, { error: 'unknown widget' }); return; }
+  const widget = analytics.latestWidget(analytics.readJsonl(ANALYTICS_PATHS.widgetsFile), widgetId);
+  if (!widget) { sendJson(res, 404, { error: 'unknown widget' }); return; }
+  if (widget.ownerUserId !== customer.userId) { sendJson(res, 403, { error: 'not authorized for this widget' }); return; }
+
+  const apiBase = `http://${HOST}:${PORT}`;
+  if (req.method === 'GET') {
+    const settings = widgetSettings.getSettings(WIDGET_SETTINGS_FILE, widgetId);
+    sendJson(res, 200, {
+      ok: true, settings,
+      snippet: widgetSettings.buildSnippet(settings, apiBase, widgetId, 'ROTATE_TO_GET_KEY'),
+    });
+    return;
+  }
+
+  let parsed;
+  try {
+    const raw = await readBody(req, BODY_LIMIT);
+    parsed = raw.trim() ? JSON.parse(raw) : {};
+  } catch (err) { sendJson(res, err.status === 413 ? 413 : 400, { error: 'invalid JSON body' }); return; }
+  const saved = await widgetSettings.saveSettings(WIDGET_SETTINGS_FILE, {
+    widgetId, userId: customer.userId, settings: parsed,
+  });
+  if (saved.error) { sendJson(res, 400, { error: saved.error }); return; }
+  log('info', 'widget.settings_saved', { widgetId, userId: customer.userId });
+  sendJson(res, 200, {
+    ok: true, settings: saved.settings,
+    snippet: widgetSettings.buildSnippet(saved.settings, apiBase, widgetId, 'ROTATE_TO_GET_KEY'),
+  });
 }
 
 /** GET gate for customer-only dashboard screens. */
@@ -2967,6 +3425,16 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // Widget Studio: single-page editor + its iframe preview host page.
+  if (pathname === '/dashboard/studio/preview' && req.method === 'GET') {
+    sendText(res, 200, studio.renderPreview(url), 'text/html; charset=utf-8');
+    return;
+  }
+  if (pathname === '/dashboard/studio' && req.method === 'GET') {
+    handleCustomerScreen(req, res, 'Widget studio', studio.renderStudioHtml);
+    return;
+  }
+
   // Templates / library / settings: customer-only screens and API.
   if (pathname === '/dashboard/templates' && req.method === 'GET') {
     handleCustomerScreen(req, res, 'Widget templates', () => renderTemplatesPageHtml('templates'));
@@ -2987,6 +3455,21 @@ const server = http.createServer((req, res) => {
   const templateMatch = req.method === 'POST' && /^\/dashboard\/api\/templates\/([^/]+)\/(claim|apply)$/.exec(pathname);
   if (templateMatch) {
     handleTemplateAction(req, res, decodeURIComponent(templateMatch[1]), templateMatch[2]);
+    return;
+  }
+  const widgetSettingsMatch = (req.method === 'GET' || req.method === 'POST') && /^\/dashboard\/api\/widgets\/([^/]+)\/settings$/.exec(pathname);
+  if (widgetSettingsMatch) {
+    handleWidgetSettings(req, res, decodeURIComponent(widgetSettingsMatch[1]));
+    return;
+  }
+  if (pathname === '/dashboard/layouts' && req.method === 'GET') {
+    handleCustomerScreen(req, res, 'Layout designs', () => renderTemplatesPageHtml('layouts'));
+    return;
+  }
+  const customizeMatch = req.method === 'GET' && /^\/dashboard\/customize\/(text|position|theme|colors)$/.exec(pathname);
+  if (customizeMatch) {
+    const section = customizeMatch[1];
+    handleCustomerScreen(req, res, (CUSTOMIZE_META[section] || {}).label || 'Customize', () => renderCustomizePageHtml(section));
     return;
   }
 
