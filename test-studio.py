@@ -86,6 +86,10 @@ def main():
             check("blocked state without subscription", "Subscription required" in page.inner_text("#studio-blocked"))
             check("blocked preview state", page.get_attribute("#preview-state", "data-state") == "blocked",
                   page.get_attribute("#preview-state", "data-state"))
+            page.goto("/dashboard/studio?section=pages", wait_until="networkidle")
+            page.wait_for_selector("#ps-blocked:not(.hidden)", timeout=8000)
+            check("page styles blocked without subscription", "Subscription required" in page.inner_text("#ps-blocked"))
+            page.goto("/dashboard/studio", wait_until="networkidle")
 
             me = page.request.get("/api/me").json()
             page.request.post("/api/checkout", data={}, headers={"X-CSRF-Token": me["csrf"]})
@@ -103,7 +107,7 @@ def main():
                 "s.options[s.selectedIndex].textContent.indexOf('Created in studio') !== -1; }", timeout=10000)
             check("created widget auto-selected", True)
             check("setup panel hidden after creation", page.is_hidden("#studio-no-widget"))
-            snippet = page.inner_text("#studio-snippet")
+            snippet = page.text_content("#studio-snippet")
             check("snippet updated after creation", 'data-widget-id="w_' in snippet and "ROTATE_TO_GET_KEY" not in snippet, snippet[:120])
 
             page.wait_for_selector("#studio-frame[src*='/dashboard/studio/preview']", timeout=10000)
@@ -114,22 +118,49 @@ def main():
             page.wait_for_function("() => document.getElementById('preview-state').getAttribute('data-state') === 'ready'", timeout=10000)
             check("ready preview state reported by host", True)
             check("saved-config chrome at rest", page.get_attribute("#preview-mode", "data-mode") == "saved")
+            check("appearance defaults to system",
+                  page.evaluate("() => { const r = document.querySelector('input[name=studio-theme]:checked'); return r && r.value; }") == "system")
 
             # Section switching.
-            sections = ["appearance", "position", "theme", "colours", "templates", "layouts", "library", "analytics", "settings", "text"]
+            sections = ["appearance", "position", "templates", "library", "installation", "content"]
             switched = True
             for name in sections:
-                page.click(f"#tab-{name}")
-                if page.get_attribute(f"#tab-{name}", "aria-selected") != "true":
+                page.click(f"a[href='/dashboard/studio?section={name}']")
+                if page.get_attribute(f"a[href='/dashboard/studio?section={name}']", "aria-current") != "page":
                     switched = False
                 if page.locator(f"#pane-{name}").is_hidden():
                     switched = False
             check("all sections switch in place", switched)
 
+            # Deep links (the old routes redirect here with ?section=).
+            page.goto("/dashboard/studio?section=library", wait_until="networkidle")
+            page.wait_for_selector("a[href='/dashboard/studio?section=library'][aria-current='page']", timeout=8000)
+            check("deep link opens the requested section", page.get_attribute("a[href='/dashboard/studio?section=library']", "aria-current") == "page")
+
+            # In-app section switching is client-side and history-aware.
+            page.goto("/dashboard/studio?section=content", wait_until="networkidle")
+            page.click("a[href='/dashboard/studio?section=position']")
+            page.wait_for_selector("#pane-position:not([hidden])", timeout=5000)
+            check("sidebar switches sections without reload", page.url.endswith("section=position"), page.url)
+            page.go_back()
+            page.wait_for_timeout(300)
+            check("browser back restores the previous section", page.locator("#pane-content").is_visible())
+            page.goto("/dashboard/studio", wait_until="networkidle")
+            page.wait_for_selector("#studio-frame[src*='/dashboard/studio/preview']", timeout=10000)
+
+            # Installation is a collapsed panel with the snippet + copy action.
+            page.click("a[href='/dashboard/studio?section=installation']")
+            check("installation panel starts collapsed",
+                  page.locator("#pane-installation details").get_attribute("open") is None)
+            page.locator("#pane-installation details summary").click()
+            check("installation snippet expands", page.is_visible("#studio-snippet"))
+            check("installation copy button present", page.is_visible("#copy-snippet"))
+            page.click("a[href='/dashboard/studio?section=content']")
+
             # Shared draft persists across section switches.
             page.fill("#greeting", "Draft greeting 42")
-            page.click("#tab-appearance")
-            page.click("#tab-text")
+            page.click("a[href='/dashboard/studio?section=appearance']")
+            page.click("a[href='/dashboard/studio?section=content']")
             check("draft survives section switch", page.input_value("#greeting") == "Draft greeting 42")
 
             # Preview reloads (debounced) when the draft changes.
@@ -157,12 +188,12 @@ def main():
             page.wait_for_selector("#studio-frame[src*='/dashboard/studio/preview']", timeout=10000)
             check("widget persists after reload", "Created in studio" in page.inner_text("#studio-widget"))
             check("saved draft persists after reload", page.input_value("#greeting") == "Preview reload check")
-            check("snippet after reload uses the placeholder key", "ROTATE_TO_GET_KEY" in page.inner_text("#studio-snippet"))
+            check("snippet after reload uses the placeholder key", "ROTATE_TO_GET_KEY" in page.text_content("#studio-snippet"))
 
             # Reset restores the saved value.
             page.fill("#greeting", "Unsaved change")
             page.click("#studio-reset")
-            check("reset restores saved value", page.input_value("#greeting") == "Preview reload check")
+            check("reset restores built-in defaults", page.input_value("#greeting") == "", page.input_value("#greeting"))
 
             # Error state: the host reports failure via postMessage.
             preview_frame = [f for f in page.frames if "/dashboard/studio/preview" in f.url][0]
@@ -173,18 +204,180 @@ def main():
             page.wait_for_function("() => document.getElementById('preview-state').getAttribute('data-state') === 'ready'", timeout=10000)
             check("preview recovers to ready", True)
 
+            # Position moves the actual widget in the preview.
+            page.click("a[href='/dashboard/studio?section=position']")
+            prev_src = page.get_attribute("#studio-frame", "src")
+            page.click(".studio-corner .tl")
+            page.wait_for_function("(old) => document.getElementById('studio-frame').getAttribute('src') !== old",
+                                   arg=prev_src, timeout=5000)
+            page.wait_for_function("() => document.getElementById('preview-state').getAttribute('data-state') === 'ready'", timeout=10000)
+            page.wait_for_timeout(300)
+            pos_frame = [f for f in page.frames if "/dashboard/studio/preview" in f.url][0]
+            host_pos = pos_frame.evaluate("() => document.getElementById('ai-chat-widget-root').getAttribute('data-position')")
+            check("position change moves the widget", host_pos == "top-left", host_pos)
+
+            # Template apply updates the shared draft + snippet, and shows state.
+            page.click("a[href='/dashboard/studio?section=templates']")
+            page.wait_for_selector("#pane-templates-body .studio-asset", timeout=8000)
+            first = page.locator("#pane-templates-body .studio-asset").first
+            tid = first.get_attribute("data-id")
+            first.locator("[data-claim]").click()
+            page.wait_for_selector(f".studio-asset[data-id='{tid}'] [data-apply]", timeout=8000)
+            check("claim shows in library", "In library" in page.locator(f".studio-asset[data-id='{tid}']").inner_text())
+            layout_before = page.input_value("#layout-select")
+            page.locator(f".studio-asset[data-id='{tid}'] [data-apply]").click()
+            page.wait_for_function("() => (document.getElementById('studio-snippet')||{}).textContent.indexOf('data-color-accent') !== -1", timeout=8000)
+            tpl_snippet = (page.text_content("#studio-snippet") or "").lower()
+            check("template apply updates snippet", "#2f6f8f" in tpl_snippet, tpl_snippet[:90])
+            check("template apply shows applied state", "Applied" in page.locator(f".studio-asset[data-id='{tid}']").inner_text())
+            check("undo layout control shown", page.is_visible("#studio-undo-layout"))
+            page.click("#studio-undo-layout")
+            check("undo layout restores previous layout", page.input_value("#layout-select") == layout_before,
+                  page.input_value("#layout-select"))
+
+            # Library apply actually applies to the draft.
+            page.click("a[href='/dashboard/studio?section=library']")
+            page.wait_for_selector("#pane-library-body .studio-asset", timeout=8000)
+            page.locator("#pane-library-body .studio-asset").first.locator("[data-apply]").click()
+            page.wait_for_function("() => document.getElementById('studio-status').textContent.indexOf('Applied') !== -1", timeout=8000)
+            check("library apply marks draft dirty", page.get_attribute("#preview-mode", "data-mode") == "draft")
+
+            # --- page styles ---
+            page.click("a[href='/dashboard/studio?section=pages']")
+            page.wait_for_selector("#ps-seen li", timeout=8000)
+            check("page styles pane loads", page.is_visible("#ps-url"))
+            check("page styles empty state", "No changes yet" in page.inner_text("#ps-changes"))
+            # website-scope rule
+            page.fill("#ps-url", "https://example.com")
+            page.select_option("#ps-scope", "website")
+            page.click("#ps-add-change")
+            page.select_option("#ps-field", "brand")
+            page.fill("#ps-value", "Site brand")
+            page.click("#ps-add")
+            page.click("#ps-save")
+            page.wait_for_function("() => [...document.querySelectorAll('#ps-rules li')].some(li => li.textContent.indexOf('website') !== -1)", timeout=8000)
+            check("website-scope rule saved", True)
+            # exact-scope rule with a different field -> conflict notice
+            page.fill("#ps-url", "https://example.com/docs/a")
+            page.select_option("#ps-scope", "exact")
+            page.click("#ps-add-change")
+            page.select_option("#ps-field", "theme")
+            page.fill("#ps-value", "dark")
+            page.click("#ps-add")
+            page.click("#ps-save")
+            page.wait_for_function("() => [...document.querySelectorAll('#ps-rules li')].some(li => li.textContent.indexOf('exact') !== -1)", timeout=8000)
+            page.wait_for_function("() => !document.getElementById('ps-conflict').classList.contains('hidden')", timeout=8000)
+            check("conflict notice shown", True)
+            check("match count shown", "matching rule" in page.inner_text("#ps-match"))
+            # colour change opens the colour picker
+            page.click("#ps-add-change")
+            page.select_option("#ps-field", "colors.accent")
+            check("colour picker shown for colour field", page.is_visible("#ps-color"))
+            page.fill("#ps-hex", "#123456")
+            page.click("#ps-add")
+            check("colour change row added", page.locator(".ps-row").filter(has_text="colors.accent").count() >= 1)
+            # XSS-safe address
+            page.fill("#ps-url", "<img src=x onerror=alert(1)>")
+            page.select_option("#ps-scope", "exact")
+            page.click("#ps-add-change")
+            page.select_option("#ps-field", "tagline")
+            page.fill("#ps-value", "Evil")
+            page.click("#ps-add")
+            page.click("#ps-save")
+            page.wait_for_function("() => [...document.querySelectorAll('#ps-rules li')].some(li => li.textContent.indexOf('<img') !== -1)", timeout=8000)
+            check("page address rendered as text", page.locator("#ps-rules img").count() == 0)
+            # responsive fit
+            page.set_viewport_size({"width": 360, "height": 740})
+            page.wait_for_timeout(300)
+            check("page styles fits 360px", page.evaluate("() => document.documentElement.scrollWidth - document.documentElement.clientWidth") <= 1)
+            page.set_viewport_size({"width": 1440, "height": 950})
+
+            # Both copy buttons, with a stubbed clipboard.
+            page.click("a[href='/dashboard/studio?section=installation']")
+            page.locator("#pane-installation details summary").click()
+            page.evaluate("() => { window.__copied = []; Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: function (t) { window.__copied.push(t); return Promise.resolve(); } } }); }")
+            page.click("#copy-snippet")
+            page.click("#copy-js-snippet")
+            page.wait_for_timeout(200)
+            copied = page.evaluate("() => window.__copied")
+            check("HTML copy button copies snippet", len(copied) >= 1 and "data-widget-id" in copied[0], str(copied)[:90])
+            check("JS copy button copies console snippet", len(copied) >= 2 and "createElement('script')" in copied[1], str(copied)[1][:90] if len(copied) > 1 else "")
+            check("copy feedback announced", "copied" in page.inner_text("#copy-status").lower(), page.inner_text("#copy-status"))
+
+            # Desktop preview is proportionally scaled.
+            scale_desktop = page.eval_on_selector(".studio-frame-scaler", "el => getComputedStyle(el).transform")
+            a_desktop = float(scale_desktop.split("(")[1].split(",")[0]) if scale_desktop.startswith("matrix(") else 1
+            check("desktop preview is scaled", 0 < a_desktop < 1, scale_desktop)
+
+            # Layout, shape, theme lock, custom position, undo, search.
+            page.click("a[href='/dashboard/studio?section=appearance']")
+            page.select_option("#layout-select", "poster")
+            page.wait_for_function("() => (document.getElementById('studio-snippet')||{}).textContent.indexOf('data-layout=\"poster\"') !== -1", timeout=5000)
+            check("layout updates snippet", True)
+            page.click(".shape-preset[data-radius='12']")
+            page.wait_for_function("() => (document.getElementById('studio-snippet')||{}).textContent.indexOf('data-radius=\"12\"') !== -1", timeout=5000)
+            check("shape preset updates snippet", True)
+
+            lock_src = page.get_attribute("#studio-frame", "src")
+            page.select_option("#theme-lock", "dark")
+            page.wait_for_function("(old) => document.getElementById('studio-frame').getAttribute('src') !== old", arg=lock_src, timeout=5000)
+            page.wait_for_function("() => document.getElementById('preview-state').getAttribute('data-state') === 'ready'", timeout=10000)
+            lock_frame = [f for f in page.frames if "/dashboard/studio/preview" in f.url][0]
+            lock_display = lock_frame.evaluate("() => { const h=document.getElementById('ai-chat-widget-root'); const t=h && h.shadowRoot.querySelector('.pw-theme'); return t ? getComputedStyle(t).display : 'missing'; }")
+            check("theme lock hides the widget toggle", lock_display == "none", lock_display)
+
+            page.click("a[href='/dashboard/studio?section=position']")
+            page.click("[data-nudge='right']")
+            page.wait_for_function("() => { const s=(document.getElementById('studio-snippet')||{}).textContent||''; return s.indexOf('data-position=\"custom\"') !== -1 && s.indexOf('data-offset-x') !== -1; }", timeout=5000)
+            check("nudge sets custom position in snippet", True)
+
+            page.click("a[href='/dashboard/studio?section=content']")
+            page.fill("#brand", "Undo me")
+            check("dirty badge after edit", page.get_attribute("#studio-status", "data-state") == "dirty")
+            page.click("#studio-undo")
+            check("undo restores the last saved config", page.input_value("#brand") != "Undo me", page.input_value("#brand"))
+            check("undo clears the dirty badge", page.get_attribute("#studio-status", "data-state") == "saved")
+
+            page.click("a[href='/dashboard/studio?section=templates']")
+            page.wait_for_selector("#pane-templates-body .studio-asset", timeout=8000)
+            total = page.locator("#pane-templates-body .studio-asset").count()
+            page.fill("#filter-templates", "ocean")
+            page.wait_for_timeout(200)
+            filtered = page.locator("#pane-templates-body .studio-asset").count()
+            check("search filters the marketplace", 1 <= filtered < total, f"{filtered}/{total}")
+            page.fill("#filter-templates", "")
+
             # Device toggle.
             page.click("#preview-mobile")
             check("mobile toggle pressed", page.get_attribute("#preview-mobile", "aria-pressed") == "true")
+            page.wait_for_timeout(400)  # let the width transition settle
             width = page.eval_on_selector("#studio-frame", "el => el.getBoundingClientRect().width")
             check("mobile preview width constrained", 300 <= width <= 400, f"width={width}")
+            scale_mobile = page.eval_on_selector(".studio-frame-scaler", "el => getComputedStyle(el).transform")
+            a_mobile = float(scale_mobile.split("(")[1].split(",")[0]) if scale_mobile.startswith("matrix(") else 1
+            check("mobile preview is unscaled", abs(a_mobile - 1) < .01, scale_mobile)
+            page.click("#preview-narrow")
+            page.wait_for_timeout(400)
+            narrow_w = page.eval_on_selector("#studio-frame", "el => el.getBoundingClientRect().width")
+            check("360px viewport applied", 340 <= narrow_w <= 374, f"width={narrow_w}")
             page.click("#preview-desktop")
+
+            page.emulate_media(reduced_motion="reduce")
+            duration = page.eval_on_selector(".studio-frame-scaler", "el => getComputedStyle(el).transitionDuration")
+            check("reduced motion disables preview transition",
+                  all(float(x.strip().rstrip("s")) < 0.001 for x in duration.split(",")), duration)
+            page.emulate_media(reduced_motion="no-preference")
 
             # Responsive + accessibility.
             page.set_viewport_size({"width": 390, "height": 844})
             page.wait_for_timeout(400)
             overflow = page.evaluate("() => document.documentElement.scrollWidth - document.documentElement.clientWidth")
             check("mobile no horizontal overflow", overflow <= 1, f"overflow={overflow}")
+            # Mobile Edit/Preview switcher: the preview is never permanently hidden.
+            page.click("#view-preview")
+            check("mobile preview switch shows preview", page.is_visible(".studio-preview"))
+            page.click("#view-edit")
+            check("mobile edit switch shows editor", page.is_visible("#studio-editor"))
             page.set_viewport_size({"width": 1440, "height": 950})
             try:
                 page.add_script_tag(url=AXE)
@@ -198,6 +391,16 @@ def main():
             # The iframe is the only host-page addition; it is removed on unload.
             page.evaluate("() => window.dispatchEvent(new Event('pagehide'))")
             check("preview iframe removed on pagehide", page.locator("#studio-frame").count() == 0)
+
+            # Admin appearance (Overview shell): cycles and persists.
+            page.goto("/dashboard", wait_until="networkidle")
+            check("admin theme attribute present", page.get_attribute("html", "data-admin-theme") in ("light", "dark"))
+            before_label = page.inner_text("#admin-theme")
+            page.click("#admin-theme")
+            after_label = page.inner_text("#admin-theme")
+            check("admin theme toggle cycles", after_label != before_label, f"{before_label} -> {after_label}")
+            page.reload(wait_until="networkidle")
+            check("admin theme persists after reload", page.inner_text("#admin-theme") == after_label)
             browser.close()
     finally:
         proc.kill()

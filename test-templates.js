@@ -34,7 +34,7 @@ function request(port, method, pathname, body, opts = {}) {
       res.on('end', () => {
         let parsed = null;
         try { parsed = raw ? JSON.parse(raw) : null; } catch { parsed = raw; }
-        resolve({ status: res.statusCode, body: parsed, setCookie: res.headers['set-cookie'] });
+        resolve({ status: res.statusCode, body: parsed, setCookie: res.headers['set-cookie'], location: res.headers.location });
       });
     });
     req.on('error', reject);
@@ -76,12 +76,71 @@ async function main() {
   check('snippet has embed key', snippet.includes('data-embed-key="KEY"'));
   check('snippet has closing script tag', snippet.includes('</scr' + 'ipt>'));
 
+  console.log('\nunit: design settings (layout, shape, position, theme lock)');
+  const ds = require('./lib/widget-settings');
+  check('layout accepted', ds.sanitize({ layout: 'poster' }).value.layout === 'poster');
+  check('unknown layout falls back', ds.sanitize({ layout: 'nope' }).value.layout === '');
+  check('radius ignored without custom shape', ds.sanitize({ radius: '12' }).value.radius === '');
+  check('radius kept when custom', ds.sanitize({ shapeCustom: true, radius: '12' }).value.radius === '12');
+  check('out-of-range radius rejected', !!ds.sanitize({ shapeCustom: true, radius: '40' }).error);
+  check('theme lock validated', ds.sanitize({ themeLock: 'dark' }).value.themeLock === 'dark');
+  check('unknown theme lock falls back', ds.sanitize({ themeLock: 'x' }).value.themeLock === 'none');
+  check('custom offsets stored', ds.sanitize({ position: 'custom', offsetX: '40', offsetY: '80' }).value.offsetX === 40);
+  check('negative offset rejected', !!ds.sanitize({ offsetX: '-1' }).error);
+  const designSnip = ds.buildSnippet(
+    ds.sanitize({ layout: 'poster', shapeCustom: true, radius: '12', themeLock: 'dark', position: 'custom', offsetX: 40, offsetY: 80 }).value,
+    'http://127.0.0.1:3100', 'w_' + 'a'.repeat(24), 'KEY');
+  check('snippet includes layout', designSnip.includes('data-layout="poster"'), designSnip);
+  check('snippet includes radius', designSnip.includes('data-radius="12"'));
+  check('snippet includes theme lock', designSnip.includes('data-theme-lock="dark"'));
+  check('snippet includes custom offsets', designSnip.includes('data-offset-x="40"') && designSnip.includes('data-offset-y="80"'));
+  check('template catalog has design metadata', t.CATALOG.every((x) => x.colors && x.design && x.design.layout));
+
+  console.log('\nunit: per-theme colour groups');
+  const migratedTheme = ds.sanitize({ colors: { accent: '#123456' } }).value;
+  check('legacy flat colour migrates into both palettes',
+    migratedTheme.light.accent === '#123456' && migratedTheme.dark.accent === '#123456');
+  const themed = ds.sanitize({ light: { accent: '#111111' }, dark: { accent: '#222222', background: '#000000' } }).value;
+  check('per-theme colours persist', themed.light.accent === '#111111' && themed.dark.accent === '#222222');
+  check('bad per-theme colour rejected', !!ds.sanitize({ dark: { accent: 'red' } }).error);
+  const themeSnip = ds.buildSnippet(themed, 'http://x', 'w_' + 'a'.repeat(24), 'K');
+  check('snippet includes the light palette', themeSnip.includes('data-color-light-accent="#111111"'), themeSnip);
+  check('snippet includes the dark palette', themeSnip.includes('data-color-dark-accent="#222222"'));
+
+  console.log('\nunit: page styles');
+  const pageStyles = require('./lib/page-styles');
+  const psRules = [
+    { id: 'any', widgetId: 'w', scope: 'any', pathPattern: '*', designOverride: { theme: 'light' }, createdAt: '2026-01-01' },
+    { id: 'site', widgetId: 'w', scope: 'website', pathPattern: 'example.com', designOverride: { theme: 'dark' }, createdAt: '2026-01-02' },
+    { id: 'prefix', widgetId: 'w', scope: 'prefix', pathPattern: 'https://example.com/docs', designOverride: { theme: 'contrast' }, createdAt: '2026-01-03' },
+    { id: 'exact', widgetId: 'w', scope: 'exact', pathPattern: 'https://example.com/docs/a', designOverride: { theme: 'dark', colors: { accent: '#abcdef' } }, createdAt: '2026-01-04' },
+  ];
+  check('exact wins', pageStyles.resolvePageStyle(psRules, 'https://example.com/docs/a').matched.id === 'exact');
+  check('prefix wins without exact', pageStyles.resolvePageStyle(psRules, 'https://example.com/docs/b').matched.id === 'prefix');
+  check('website wins without prefix', pageStyles.resolvePageStyle(psRules, 'https://example.com/blog').matched.id === 'site');
+  check('any is the fallback', pageStyles.resolvePageStyle(psRules, 'https://other.test/').matched.id === 'any');
+  check('subdomain matches website scope', pageStyles.resolvePageStyle(psRules, 'https://www.example.com/x').matched.id === 'site');
+  check('port is ignored', pageStyles.resolvePageStyle(psRules, 'https://example.com:8443/blog').matched.id === 'site');
+  check('hostMatches is subdomain-safe', pageStyles.hostMatches('example.com', 'shop.example.com') && !pageStyles.hostMatches('example.com', 'notexample.com'));
+  const conflict = pageStyles.resolvePageStyle([
+    { id: 'a', widgetId: 'w', scope: 'website', pathPattern: 'example.com', designOverride: { theme: 'dark' }, createdAt: '2026-01-01' },
+    { id: 'b', widgetId: 'w', scope: 'website', pathPattern: 'example.com', designOverride: { position: 'top-left' }, createdAt: '2026-01-02' },
+  ], 'https://example.com/x');
+  check('conflicting rules reported', conflict.conflicts.length === 1, JSON.stringify(conflict.conflicts));
+  const migrated = pageStyles.migrateOverride({ brand: 'BOLD', theme: 'dark', colors: { accent: '#123456', text: '' } });
+  check('migration drops default fields',
+    JSON.stringify(migrated) === JSON.stringify({ theme: 'dark', colors: { accent: '#123456' } }), JSON.stringify(migrated));
+  const evil = pageStyles.resolvePageStyle([{ id: 'x', widgetId: 'w', scope: 'any', pathPattern: '*', designOverride: { brand: '<img src=x onerror=alert(1)>' }, createdAt: '2026' }], 'https://e.test/');
+  check('override values stay plain strings', evil.design.brand === '<img src=x onerror=alert(1)>');
+  check('unparseable url resolves nothing', pageStyles.resolvePageStyle(psRules, 'not a url').matched === null);
+
   console.log('\nintegration: gated routes + claim/apply');
   const child = spawn(process.execPath, [path.join(ROOT, 'server.js')], {
     env: {
       ...process.env,
       PORT: String(PORT), HOST: '127.0.0.1',
       ANALYTICS_MODE: 'demo', ANALYTICS_DIR: dir, ACCOUNTS_DIR: dir,
+      FEEDBACK_LOG: path.join(dir, 'feedback.jsonl'),
       TEMPLATES_DIR: dir, ADMIN_TOKEN: ADMIN, ALLOWED_ORIGINS: '*',
       GEMINI_API_KEY: '', RATE_LIMIT: '100000', FEEDBACK_RATE_LIMIT: '100000', AUTH_RATE_LIMIT: '1000',
     },
@@ -100,7 +159,9 @@ async function main() {
     check('server healthy', healthy);
 
     const anon = await request(PORT, 'GET', '/dashboard/templates');
-    check('templates page gated', anon.status === 401);
+    check('templates page redirects to studio', anon.status === 302 && anon.location === '/dashboard/studio?section=templates');
+    const anonStudio = await request(PORT, 'GET', '/dashboard/studio');
+    check('studio gated when signed out', anonStudio.status === 401);
     const anonApi = await request(PORT, 'GET', '/dashboard/api/templates');
     check('templates api gated', anonApi.status === 401);
 
@@ -110,8 +171,8 @@ async function main() {
 
     const before = await request(PORT, 'GET', '/dashboard/api/templates', null, { cookie });
     check('no subscription blocks templates', before.status === 402 && before.body.blocked);
-    const blockedPage = await request(PORT, 'GET', '/dashboard/templates', null, { cookie });
-    check('blocked page still renders', blockedPage.status === 200 && String(blockedPage.body).includes('Subscription required'));
+    const blockedPage = await request(PORT, 'GET', '/dashboard/studio', null, { cookie });
+    check('studio renders for a signed-in user', blockedPage.status === 200 && String(blockedPage.body).includes('studio-workspace'));
 
     const co = await request(PORT, 'POST', '/api/checkout', {}, { cookie, csrf });
     check('demo checkout activates', co.status === 201 || co.status === 200);
@@ -136,8 +197,8 @@ async function main() {
     const after = await request(PORT, 'GET', '/dashboard/api/templates', null, { cookie });
     check('library reflects applied widget', after.body.claims['support-desk'].widgetId === created.body.widget.id);
 
-    const libraryPage = await request(PORT, 'GET', '/dashboard/library', null, { cookie });
-    check('library page renders', libraryPage.status === 200 && String(libraryPage.body).includes('Your library'));
+    const libraryPage = await request(PORT, 'GET', '/dashboard/studio?section=library', null, { cookie });
+    check('library section renders in studio', libraryPage.status === 200 && String(libraryPage.body).includes('studio-workspace'));
     const settingsPage = await request(PORT, 'GET', '/dashboard/settings', null, { cookie });
     check('settings page renders', settingsPage.status === 200 && String(settingsPage.body).includes('Settings'));
 
@@ -164,14 +225,78 @@ async function main() {
     const badColor = await request(PORT, 'POST', '/dashboard/api/widgets/' + created.body.widget.id + '/settings', { colors: { accent: 'red' } }, { cookie, csrf });
     check('invalid colour rejected', badColor.status === 400);
 
+    // --- page styles API ---
+    const psWidget = created.body.widget.id;
+    const psAnon = await request(PORT, 'GET', '/api/page-styles?widgetId=' + psWidget);
+    check('page styles API gated', psAnon.status === 401);
+    const psAdd = await request(PORT, 'POST', '/api/page-styles',
+      { widgetId: psWidget, scope: 'website', pathPattern: 'example.com', designOverride: { theme: 'dark', colors: { accent: '#123456' } } },
+      { cookie, csrf });
+    check('page style created', psAdd.status === 200 && psAdd.body.rule, JSON.stringify(psAdd.body));
+    const psList = await request(PORT, 'GET', '/api/page-styles?widgetId=' + psWidget, null, { cookie });
+    check('page styles listed', psList.status === 200 && psList.body.rules.length === 1);
+    const psResolve = await request(PORT, 'GET',
+      '/api/resolve-page-style?widgetId=' + psWidget + '&url=' + encodeURIComponent('https://shop.example.com/p'));
+    check('resolve applies subdomain rule', psResolve.status === 200 && psResolve.body.design.theme === 'dark', JSON.stringify(psResolve.body));
+    const psMiss = await request(PORT, 'GET',
+      '/api/resolve-page-style?widgetId=' + psWidget + '&url=' + encodeURIComponent('https://other.test/x'));
+    check('resolve misses other host', Object.keys(psMiss.body.design).length === 0);
+    const psBad = await request(PORT, 'POST', '/api/page-styles',
+      { widgetId: psWidget, scope: 'exact', pathPattern: 'https://x/y', designOverride: { colors: { accent: 'red' } } }, { cookie, csrf });
+    check('page style bad colour rejected', psBad.status === 400);
+    const psForeign = await request(PORT, 'POST', '/api/page-styles',
+      { widgetId: 'w_' + 'a'.repeat(24), scope: 'any', designOverride: { theme: 'dark' } }, { cookie, csrf });
+    check('page style rejects foreign widget', psForeign.status === 403);
+    const seen = await request(PORT, 'GET', '/api/seen-pages?widgetId=' + psWidget, null, { cookie });
+    check('seen pages API responds', seen.status === 200 && Array.isArray(seen.body.pages));
+
+    // --- flagged feedback drill-down + review ---
+    const fb = await request(PORT, 'POST', '/api/feedback',
+      { rating: 'down', comment: 'Battery answer was wrong', widgetId: psWidget, embedKey: created.body.embedKey, sessionId: 'sess-drill-1', pageUrl: 'https://example.com/p' }, {});
+    check('feedback accepted', fb.status === 202 && fb.body.id, JSON.stringify(fb.body));
+    const flagged = await request(PORT, 'GET', '/dashboard/api/widgets/' + psWidget + '/flagged-feedback', null, { cookie });
+    check('flagged feedback listed', flagged.status === 200 && flagged.body.rows.some((r) => r.id === fb.body.id), JSON.stringify(flagged.body).slice(0, 120));
+    const flaggedAnon = await request(PORT, 'GET', '/dashboard/api/widgets/' + psWidget + '/flagged-feedback');
+    check('flagged feedback gated', flaggedAnon.status === 401);
+    const reviewNoCsrf = await request(PORT, 'POST', '/api/feedback/' + fb.body.id + '/review', {}, { cookie });
+    check('review requires CSRF', reviewNoCsrf.status === 403);
+    const review = await request(PORT, 'POST', '/api/feedback/' + fb.body.id + '/review', {}, { cookie, csrf });
+    check('review succeeds', review.status === 200 && review.body.reviewed, JSON.stringify(review.body));
+    const afterReview = await request(PORT, 'GET', '/dashboard/api/widgets/' + psWidget + '/flagged-feedback', null, { cookie });
+    check('reviewed row removed from the queue', !afterReview.body.rows.some((r) => r.id === fb.body.id));
+    const reviewAgain = await request(PORT, 'POST', '/api/feedback/' + fb.body.id + '/review', {}, { cookie, csrf });
+    check('review is idempotent', reviewAgain.status === 200 && reviewAgain.body.alreadyReviewed === true);
+
+    // --- overview / analytics split ---
+    const overview = await request(PORT, 'GET', '/dashboard/overview', null, { cookie });
+    const overviewHtml = String(overview.body);
+    check('overview renders', overview.status === 200 && overviewHtml.includes('Getting started') && overviewHtml.includes('dash-side'));
+    check('overview shows widget status', overviewHtml.includes('Your widgets'));
+    check('overview has no analytics metrics', !overviewHtml.includes('id="cards"'));
+    const overviewAnon = await request(PORT, 'GET', '/dashboard/overview');
+    check('overview gated when signed out', overviewAnon.status === 401);
+
     // --- sidebar + subpages + removed token form ---
     const dashPage = await request(PORT, 'GET', '/dashboard', null, { cookie });
     const dashHtml = String(dashPage.body);
-    check('dashboard has sidebar', dashHtml.includes('dash-side') && dashHtml.includes('/dashboard/customize/colors'));
+    check('dashboard has sidebar', dashHtml.includes('dash-side') && dashHtml.includes('/dashboard/studio'));
+    check('sidebar has only the four main links',
+      ['/dashboard/overview', '/dashboard/studio', '/dashboard/analytics', '/dashboard/settings']
+        .every((href) => dashHtml.includes(href)) && !dashHtml.includes('/dashboard/customize/'));
     check('admin token form removed from customer dashboard', !dashHtml.includes('id="login-form"') && !dashHtml.includes('Platform access'));
-    for (const sub of ['/dashboard/layouts', '/dashboard/customize/text', '/dashboard/customize/position', '/dashboard/customize/theme', '/dashboard/customize/colors']) {
-      const pageRes = await request(PORT, 'GET', sub, null, { cookie });
-      check('subpage renders ' + sub, pageRes.status === 200 && String(pageRes.body).includes('dash-side'));
+    // Duplicate pages now redirect into the single Studio editor.
+    const redirects = {
+      '/dashboard/templates': '/dashboard/studio?section=templates',
+      '/dashboard/layouts': '/dashboard/studio?section=templates',
+      '/dashboard/library': '/dashboard/studio?section=library',
+      '/dashboard/customize/text': '/dashboard/studio?section=content',
+      '/dashboard/customize/position': '/dashboard/studio?section=position',
+      '/dashboard/customize/theme': '/dashboard/studio?section=appearance',
+      '/dashboard/customize/colors': '/dashboard/studio?section=appearance',
+    };
+    for (const [from, to] of Object.entries(redirects)) {
+      const pageRes = await request(PORT, 'GET', from, null, { cookie });
+      check('redirects ' + from, pageRes.status === 302 && pageRes.location === to, pageRes.status + ' ' + pageRes.location);
     }
   } finally {
     child.kill();

@@ -133,6 +133,32 @@ def main():
             page.wait_for_function("document.querySelector('#pages') && document.querySelectorAll('#pages li').length > 0", timeout=8000)
             check("summary shows hashed pages", re.search(r"[0-9a-f]{32}", page.inner_text("#pages")) is not None)
 
+            # --- drill-down modal + CSV export ---
+            page.click("#open-drill")
+            page.wait_for_selector("#drill-modal:not(.hidden)", timeout=5000)
+            check("drill modal opens", page.is_visible("#drill-modal"))
+            check("focus moves into the modal",
+                  page.evaluate("() => document.getElementById('drill-modal').contains(document.activeElement)"))
+            page.wait_for_function(
+                "() => /Nothing flagged|item\\(s\\) awaiting/.test(document.getElementById('drill-state').textContent)",
+                timeout=8000,
+            )
+            check("drill modal shows a state", True)
+            page.keyboard.press("Escape")
+            page.wait_for_selector("#drill-modal", state="hidden", timeout=5000)
+            check("escape closes the modal", page.is_hidden("#drill-modal"))
+            check("focus returns to the trigger",
+                  page.evaluate("() => document.activeElement && document.activeElement.id === 'open-drill'"))
+            with page.expect_download() as download_info:
+                page.click("#export-csv")
+            download = download_info.value
+            check("CSV export downloads",
+                  download.suggested_filename.startswith("analytics-") and download.suggested_filename.endswith(".csv"),
+                  download.suggested_filename)
+            csv = open(download.path(), encoding="utf-8").read()
+            check("CSV has section/label/value rows",
+                  csv.splitlines()[0] == "section,label,value" and "totals,conversations" in csv, csv[:80])
+
             # embed panel placeholder before rotation
             check("embed placeholder before rotate", page.is_visible("#rotate-btn") and page.is_hidden("#copy-btn"))
             snippet_pre = page.inner_text("#snippet")

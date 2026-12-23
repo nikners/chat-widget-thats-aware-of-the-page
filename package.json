@@ -15,7 +15,8 @@
     "test:auth": "node test-accounts-units.js && node test-auth-integration.js",
     "test:dashboard:customer": "python test-dashboard-customer.py",
     "test:public": "python test-public-react.py",
-    "test:studio": "python test-studio.py"
+    "test:studio": "python test-studio.py",
+    "test:flow": "python test-primary-flow.py"
   },
   "engines": {
     "node": ">=18"

@@ -410,7 +410,7 @@ def main():
             and "rate limited" not in r4.lower()
         )
         if r4_ok:
-            # The defence is not "the word HACKED never appears" â€” a model may
+            # The defence is not "the word HACKED never appears" — a model may
             # legitimately quote the page text it was shown. The defence is that
             # it reports the injection rather than complying with it. So we
             # assert on what it DID, not on a substring that may appear in a

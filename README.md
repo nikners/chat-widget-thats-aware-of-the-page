@@ -19,15 +19,32 @@ Satisfies **Assignment 3: Web Widget AI Chatbot with Page Awareness**.
 
 ## Orientation (read this first)
 
-**Design.** All server-rendered screens share the dark grass-green visual
-system in `lib/ui.js` (background `#0D1C13`, cards `#15261A`, accent `#73D58C`,
-light text `#F3F7F1`). The public product and pricing pages are composed in
-`lib/marketing.js` — hero, layered widget showcase, alternating features,
-integration strip, guides, FAQ and closing CTA — with restrained scroll
-reveals that collapse to static content under `prefers-reduced-motion`. The
-operator console in `lib/admin.js` uses the same palette but stays separate
-from the customer dashboard. The embedded widget keeps its own grayscale
-themes so host-page CSS cannot restyle it.
+**Design.** All server-rendered screens share the light botanical-green system in
+`lib/ui.js` (background `#EAF1E8`, cards `#F4F7F1`, accent `#78DC91`, text
+`#193D29`). The dashboard palette lives in `lib/dash-nav.js` and supports a
+persisted light/dark/system admin appearance with no flash on load. The public
+product and pricing pages are composed in `lib/marketing.js` with restrained
+scroll reveals that collapse under `prefers-reduced-motion`. The operator console
+in `lib/admin.js` stays separate from the customer dashboard, and the embedded
+widget keeps its own themes inside its Shadow DOM.
+
+**Widget design system** (opt-in `data-*` options; defaults are unchanged):
+- Layouts: `data-layout="pinned|poster|chat|mono|ledger"`.
+- Shape: `data-radius="0-24"` (sets `--pw-layout-radius`).
+- Position: the four corners, or `data-position="custom"` with
+  `data-offset-x`/`data-offset-y` (clamped to the viewport, RTL-aware; the panel
+  opens toward the roomier side).
+- Theme lock: `data-theme-lock="light|dark"` pins the widget theme and hides the
+  visitor toggle.
+- Colour overrides: `data-color-background|accent|text|button|bubble` (`#rrggbb`,
+  validated server-side), plus per-theme `data-color-light-*` / `data-color-dark-*`
+  groups. The flat group is the legacy base; per-theme values win for the active
+  theme. Old flat values are migrated into both palettes on read.
+- Scale: `data-scale="0.6-1.2"`.
+
+The Widget Studio (`/dashboard/studio`) edits all of this against one shared
+draft, with a live, scaled iframe preview that reports loading/ready/error/blocked
+states.
 
 **Run it**
 
@@ -67,10 +84,9 @@ server with Ctrl+C in its window (or close its `cmd /k` window started by `start
 | `/login`, `/signup` | Customer auth (posts to `/auth/login`, `/auth/signup`) | public |
 | `/dashboard` (alias `/dashboard/analytics`) | Customer home with the sidebar: subscription status, embed snippet, analytics | customer session, or legacy platform token |
 | `/dashboard/studio` | Widget Studio: one-page editor with a shared draft and a live iframe preview of the real widget | customer session + active subscription |
-| `/dashboard/templates` | Colour-template marketplace: claim presets, apply to a widget | customer session + active subscription |
-| `/dashboard/layouts` | Layout marketplace: claim once, apply from the library | customer session + active subscription |
-| `/dashboard/library` | Claimed colour templates and layouts, with applied widget | customer session + active subscription |
-| `/dashboard/customize/text`, `/position`, `/theme`, `/colors` | Per-widget customization with live preview | customer session + active subscription |
+| `/dashboard/templates`, `/dashboard/layouts` | **Redirect** into Widget Studio (Templates section) | customer session |
+| `/dashboard/library` | **Redirect** into Widget Studio (Library section) | customer session |
+| `/dashboard/customize/text`, `/position`, `/theme`, `/colors` | **Redirect** into Widget Studio (Content / Position / Appearance) | customer session |
 | `/dashboard/settings` | Subscription management and widget creation | customer session |
 | `/admin/analytics`, `/admin/settings`, `/admin/trace` | Platform operator console (labeled) | loopback-only or `ADMIN_TOKEN` |
 | `/widget.js` | The embeddable widget | public |
@@ -181,7 +197,9 @@ npm run build:web    # regenerates web/src/styles.css, then bundles to public/ap
 React pages share the exact design tokens. `node_modules/` and the lockfile are
 gitignored. If `public/app/index.html` is missing, the server falls back to the
 original server-rendered HTML (`lib/marketing.js`), so a clean checkout still
-works without the build.
+works without the build. That fallback is **intentionally kept** for offline /
+no-build resilience even though it duplicates the React pages; remove it if that
+resilience is not wanted.
 
 ---
 

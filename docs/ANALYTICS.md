@@ -106,6 +106,39 @@ distinct non-null `sessionHash` values among chat events, and `timing` is
 computed over chat events only. `pages` is capped at the 10 most-viewed hashed
 pages. This is per-widget and scoped: it never returns another widget's data.
 
+## Feedback drill-down and review
+
+Flagged feedback (thumbs-down) is surfaced per widget and can be marked reviewed.
+
+**Feedback-to-widget linkage**
+- New rows in `data/feedback.jsonl` store `widgetId` (resolved by the same
+  attribution as the request). This is an additive field; older rows lack it.
+- Older rows are matched by session hash: `HMAC(sessionId, ANALYTICS_HMAC_SECRET)`
+  (first 32 hex chars) compared with the `sessionHash` already stored on chat
+  events, which also carry `widgetId`. No new identifier is stored for this.
+- A row with neither linkage is never shown to a customer.
+
+**Review audit (additive store)**
+- `data/feedback-reviews.jsonl`: `{ feedbackId, widgetId, reviewerUserId, reviewedAt }`.
+  The feedback log is never rewritten; a reviewed id is simply filtered out of
+  the queue. Repeat reviews are idempotent (`alreadyReviewed: true`).
+- An audit line `feedback.review` is also written to the server log.
+
+**Endpoints**
+- `GET /dashboard/api/widgets/:id/flagged-feedback` (customer session,
+  entitlement, ownership; legacy admin allowed).
+- `POST /api/feedback/:id/review` (customer session, CSRF, origin, ownership).
+
+**Dashboard UI**
+- Status pill aggregates server/client errors and fallbacks from the summary
+  (blocked requests are not in that payload). The drill-down modal is
+  `role="dialog" aria-modal="true"` with a focus trap, Escape to close, focus
+  return, and loading/empty/error states. Failed-conversation and 5xx/blocked
+  links are disabled with explanations because those samples are not stored.
+  Feedback `pageUrl` values are rendered as text and opened with
+  `rel="noopener noreferrer"` (active-page entries are hashes, not URLs).
+- CSV export: `analytics-{widget}-{range}.csv` with `section,label,value` rows.
+
 ## Platform admin stays separate
 
 `/admin/analytics` and `/metrics` remain platform-level, local-only (or

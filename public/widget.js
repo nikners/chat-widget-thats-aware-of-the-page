@@ -75,6 +75,14 @@
     brand: scriptOption('brand', 'BOLD'),
     tagline: scriptOption('tagline', 'Page Assistant'),
     position: scriptOption('position', 'bottom-right'),
+    // Optional overall scale, e.g. data-scale="0.85". Clamped to 0.6-1.2.
+    scale: scriptOption('scale', '1'),
+    // Opt-in dashboard design hooks (all default to the existing behaviour).
+    layout: scriptOption('layout', ''),
+    radius: scriptOption('radius', ''),
+    offsetX: scriptOption('offset-x', ''),
+    offsetY: scriptOption('offset-y', ''),
+    themeLock: scriptOption('theme-lock', ''),
     placeholder: scriptOption('placeholder', 'Ask about this page...'),
     sendLabel: scriptOption('send-label', 'Send message'),
     // Optional embed preset, used by dashboard templates. A visitor can still
@@ -1059,23 +1067,80 @@
   host.style.position = 'fixed';
   host.style.zIndex = '2147483000';
   // Launcher corner. The panel opens away from the nearest edge.
-  var POSITIONS = ['bottom-right', 'bottom-left', 'top-right', 'top-left'];
+  var POSITIONS = ['bottom-right', 'bottom-left', 'top-right', 'top-left', 'custom'];
   var position = POSITIONS.indexOf(CONFIG.position) !== -1 ? CONFIG.position : 'bottom-right';
   host.setAttribute('data-position', position);
-  if (position.indexOf('left') !== -1) host.style.left = '20px';
-  else host.style.right = '20px';
-  if (position.indexOf('top') === 0) host.style.top = '20px';
-  else host.style.bottom = '20px';
-  // Optional colour overrides from data-color-* (dashboard customization).
+  if (position === 'custom') {
+    // Explicit coordinates, clamped into the viewport. In RTL the offset is
+    // measured from the right edge so it mirrors naturally.
+    var ox = Number(CONFIG.offsetX);
+    var oy = Number(CONFIG.offsetY);
+    if (!isFinite(ox)) ox = 24;
+    if (!isFinite(oy)) oy = 24;
+    var rtl = (document.documentElement.getAttribute('dir') || document.dir || '').toLowerCase() === 'rtl';
+    var maxX = Math.max(8, window.innerWidth - 72);
+    var maxY = Math.max(8, window.innerHeight - 72);
+    var x = rtl ? window.innerWidth - ox - 56 : ox;
+    x = Math.min(Math.max(8, x), maxX);
+    var y = Math.min(Math.max(8, oy), maxY);
+    host.style.left = x + 'px';
+    host.style.top = y + 'px';
+    host.style.right = 'auto';
+    host.style.bottom = 'auto';
+    // Keep the panel inside the viewport: open toward the roomier side.
+    host.setAttribute('data-panel-x', x > window.innerWidth / 2 ? 'right' : 'left');
+    host.setAttribute('data-panel-y', y > window.innerHeight / 2 ? 'up' : 'down');
+  } else {
+    if (position.indexOf('left') !== -1) host.style.left = '20px';
+    else host.style.right = '20px';
+    if (position.indexOf('top') === 0) host.style.top = '20px';
+    else host.style.bottom = '20px';
+  }
+  // Named layout + shape radius are opt-in; no attribute means the base design.
+  var LAYOUTS = ['pinned', 'poster', 'chat', 'mono', 'ledger'];
+  if (LAYOUTS.indexOf(CONFIG.layout) !== -1) host.setAttribute('data-layout', CONFIG.layout);
+  var radius = Number(CONFIG.radius);
+  if (isFinite(radius) && radius > 0) {
+    radius = Math.min(24, Math.max(0, radius));
+    host.style.setProperty('--pw-layout-radius', radius + 'px');
+  }
+  // Optional opt-in scale (data-scale="0.85"): shrinks the launcher AND panel
+  // together for dense sites. Default 1 keeps the existing fixed sizes; the
+  // value is clamped to a safe range so the widget can never vanish or balloon.
+  var scale = Number(CONFIG.scale);
+  if (!isFinite(scale) || scale <= 0) scale = 1;
+  scale = Math.min(1.2, Math.max(0.6, scale));
+  if (scale !== 1) {
+    host.style.transform = 'scale(' + scale + ')';
+    host.style.transformOrigin =
+      (position.indexOf('top') === 0 ? 'top' : 'bottom') + ' ' +
+      (position.indexOf('left') !== -1 ? 'left' : 'right');
+  }
+  // Optional colour overrides. Flat data-color-* is the legacy base; the
+  // per-theme data-color-light-*/dark-* groups are applied in applyTheme().
   var COLOR_VARS = {
     background: '--pw-bg', accent: '--pw-accent', text: '--pw-text',
     button: '--pw-user-bubble', bubble: '--pw-bot-bubble',
   };
   var HEX_COLOUR = /^#[0-9a-fA-F]{6}$/;
+  var BASE_COLORS = {};
+  var THEME_COLORS = { light: {}, dark: {} };
   Object.keys(COLOR_VARS).forEach(function (name) {
     var value = scriptOption('color-' + name, '');
-    if (HEX_COLOUR.test(value)) host.style.setProperty(COLOR_VARS[name], value);
+    if (HEX_COLOUR.test(value)) BASE_COLORS[name] = value;
+    ['light', 'dark'].forEach(function (group) {
+      var themed = scriptOption('color-' + group + '-' + name, '');
+      if (HEX_COLOUR.test(themed)) THEME_COLORS[group][name] = themed;
+    });
   });
+  function applyThemeColors(theme) {
+    var palette = theme === 'light' ? THEME_COLORS.light : THEME_COLORS.dark;
+    Object.keys(COLOR_VARS).forEach(function (name) {
+      var value = palette[name] || BASE_COLORS[name];
+      if (value) host.style.setProperty(COLOR_VARS[name], value);
+      else host.style.removeProperty(COLOR_VARS[name]);
+    });
+  }
   (document.body || document.documentElement).appendChild(host);
 
   var shadow = host.attachShadow({ mode: 'open' });
@@ -1626,6 +1691,27 @@
 
     '@media (max-width: 480px) {',
     '  .pw-panel { width: calc(100vw - 24px); height: calc(100vh - 100px); right: -4px; }',
+    '}',
+
+    /* --- opt-in shape, layout and custom position (default untouched) --- */
+    '.pw-panel, .pw-launcher, .pw-msg, .pw-inputrow textarea, .pw-send { border-radius: var(--pw-layout-radius, 0); }',
+    ':host([data-position="custom"][data-panel-y="up"]) .pw-panel { top: auto; bottom: 68px; }',
+    ':host([data-position="custom"][data-panel-y="down"]) .pw-panel { top: 68px; bottom: auto; }',
+    ':host([data-position="custom"][data-panel-x="right"]) .pw-panel { right: 0; left: auto; }',
+    ':host([data-position="custom"][data-panel-x="left"]) .pw-panel { left: 0; right: auto; }',
+    ':host([data-layout="pinned"]) .pw-panel { width: min(440px, calc(100vw - 24px)); }',
+    ':host([data-layout="pinned"]) .pw-log { padding-bottom: 1.5rem; }',
+    ':host([data-layout="poster"]) .pw-panel { width: min(520px, calc(100vw - 24px)); }',
+    ':host([data-layout="poster"]) .pw-msg { font-size: 0.95rem; line-height: 1.65; }',
+    ':host([data-layout="poster"]) .pw-header { padding-top: 0.9rem; padding-bottom: 0.9rem; }',
+    ':host([data-layout="chat"]) .pw-panel { width: min(340px, calc(100vw - 24px)); }',
+    ':host([data-layout="chat"]) .pw-msg { max-width: 94%; }',
+    ':host([data-layout="mono"]) .pw-panel { width: min(380px, calc(100vw - 24px)); border-width: 2px; font-family: ui-monospace, Menlo, Consolas, monospace; }',
+    ':host([data-layout="mono"]) .pw-msg { letter-spacing: 0; }',
+    ':host([data-layout="ledger"]) .pw-panel { width: min(400px, calc(100vw - 24px)); border-left-width: 4px; }',
+    ':host([data-layout="ledger"]) .pw-bot { border-left-width: 3px; }',
+    '@media (max-width: 480px) {',
+    '  :host([data-layout="poster"]) .pw-panel, :host([data-layout="pinned"]) .pw-panel, :host([data-layout="mono"]) .pw-panel, :host([data-layout="ledger"]) .pw-panel { width: calc(100vw - 24px); }',
     '}'
   ].join('\n');
 
@@ -2446,6 +2532,7 @@
   function applyTheme(theme, opts) {
     if (THEMES.indexOf(theme) === -1) theme = 'dark';
     host.setAttribute('data-theme', theme);
+    applyThemeColors(theme);
 
     // Show the icon for the theme you would switch TO, which is the usual
     // convention: a sun in dark mode means "switch to light".
@@ -2466,6 +2553,13 @@
   }
 
   applyTheme(THEMES.indexOf(CONFIG.theme) !== -1 ? CONFIG.theme : storage.getTheme());
+  // Admin theme lock: pin the widget theme and hide the visitor toggle.
+  var themeLock = CONFIG.themeLock === 'light' || CONFIG.themeLock === 'dark' ? CONFIG.themeLock : '';
+  if (themeLock) {
+    applyTheme(themeLock);
+    var lockedToggle = shadow.querySelector('.pw-theme');
+    if (lockedToggle) lockedToggle.style.display = 'none';
+  }
 
   // A theme change (including a host or test setting data-theme directly) also
   // pulls in the full stylesheet, so colours are correct without an open.

@@ -145,8 +145,11 @@ until then). Gating points:
 
 ### Dashboard sidebar and customization
 
-The customer dashboard has a sidebar linking: Overview, Colour templates,
-Layouts, Library, Text & labels, Position, Theme, Colours, Analytics, Settings.
+The customer dashboard sidebar links: Overview, Widget Studio, Analytics,
+Settings. The Widget Studio is the single editor, with sections for Content,
+Appearance, Position, Templates, Library and Installation. The older pages
+(`/dashboard/templates`, `/layouts`, `/library`, `/customize/*`) now redirect
+into the matching Studio section, so there is no parallel UI.
 
 - `/dashboard/layouts` is a second marketplace over the same claim rows: layout
   ids are just other `templateId` values in `template-claims.jsonl`, so there is
@@ -163,6 +166,21 @@ Layouts, Library, Text & labels, Position, Theme, Colours, Analytics, Settings.
 - The admin-token sign-in was removed from the customer login. Platform tokens
   are used at `/admin/*` (and the legacy `/dashboard/api/session` endpoint),
   never in the customer-facing form.
+- `widget-settings.jsonl` rows also carry opt-in design fields: `layout`
+  (pinned/poster/chat/mono/ledger), `shapeCustom` + `radius` (0-24), custom
+  `offsetX`/`offsetY` coordinates, and `themeLock` (none/light/dark). They are
+  additive; older rows fall back to defaults, and no existing field changed.
+  Colour and numeric values are validated server-side (`#rrggbb`, radius range,
+  non-negative offsets).
+- Colour groups: settings now also store `light` and `dark` palettes (same five
+  colour tokens each). The legacy flat `colors` object is kept as an alias for
+  `light`. Migration on read/write: a saved row without `light`/`dark` has its
+  flat colours copied into **both** groups, so existing embeds look unchanged;
+  explicit per-theme values always win. The widget applies the palette matching
+  its active theme (light vs dark/high-contrast) and falls back to the flat
+  values. Invalid per-theme colours are rejected with a 400.
+- The admin dashboard appearance (light/dark/system) is a browser preference
+  stored in `localStorage` (`pw-admin-theme`), not account data.
 
 ## JSONL choice and migration
 
