@@ -2213,17 +2213,9 @@ ADMIN_TOKEN=replace-with-a-long-random-token</pre>
  * user still sees the catalog and an explicit renew state.
  */
 /* Miniature widget previews for the template/layout marketplaces. */
-/** Customer settings: subscription management and widget creation. */
-function renderCustomerSettingsHtml() {
+/** Settings content + script, reused by the Studio's Settings section. */
+function settingsParts() {
   const body = `
-<div class="ui-spread" style="margin-bottom:1.25rem">
-  <div>
-    <p class="ui-kicker">Customer dashboard</p>
-    <h1 style="font-size:1.7rem;margin:0">Settings</h1>
-    <p class="muted" style="margin:.3rem 0 0">Manage your subscription and create widgets.</p>
-  </div>
-</div>
-
 <p id="notice" class="ui-alert ui-alert--info hidden" role="status" aria-live="polite"></p>
 
 <div class="ui-grid">
@@ -2336,17 +2328,7 @@ function renderCustomerSettingsHtml() {
   load();
 })();`;
 
-  return ui.shell({
-    title: 'Dashboard settings',
-    active: '/dashboard/settings',
-    body: dashNav.layout('settings', body),
-    css: dashNav.CSS,
-    mainClass: 'dash-main',
-    script,
-    nav: dashNav.SHELL_NAV,
-    brandHref: dashNav.SHELL_BRAND.brandHref,
-    brandLabel: dashNav.SHELL_BRAND.brandLabel,
-  });
+  return { body, script };
 }
 
 function handleMarketing(req, res) {
@@ -3122,7 +3104,10 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (pathname === '/dashboard/studio' && req.method === 'GET') {
-    handleCustomerScreen(req, res, 'Widget studio', () => studio.renderStudioHtml(url));
+    handleCustomerScreen(req, res, 'Widget studio', () => {
+      const parts = settingsParts();
+      return studio.renderStudioHtml(url, { settingsBody: parts.body, settingsScript: parts.script });
+    });
     return;
   }
 
@@ -3138,7 +3123,7 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (pathname === '/dashboard/settings' && req.method === 'GET') {
-    handleCustomerScreen(req, res, 'Dashboard settings', renderCustomerSettingsHtml);
+    redirect(res, '/dashboard/studio?section=settings');
     return;
   }
   if (pathname === '/dashboard/api/templates' && req.method === 'GET') {

@@ -200,7 +200,9 @@ async function main() {
     const libraryPage = await request(PORT, 'GET', '/dashboard/studio?section=library', null, { cookie });
     check('library section renders in studio', libraryPage.status === 200 && String(libraryPage.body).includes('studio-workspace'));
     const settingsPage = await request(PORT, 'GET', '/dashboard/settings', null, { cookie });
-    check('settings page renders', settingsPage.status === 200 && String(settingsPage.body).includes('Settings'));
+    check('settings redirects into the studio',
+      settingsPage.status === 302 && settingsPage.location === '/dashboard/studio?section=settings',
+      settingsPage.status + ' ' + settingsPage.location);
 
     // --- layouts reuse the same claim store ---
     check('layouts are listed', Array.isArray(list.body.layouts) && list.body.layouts.length >= 2);

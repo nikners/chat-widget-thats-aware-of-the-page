@@ -132,6 +132,13 @@ def main():
                     switched = False
             check("all sections switch in place", switched)
 
+            # Settings is merged into the Studio as a section.
+            page.click("a[href='/dashboard/studio?section=settings']")
+            page.wait_for_selector("#widget-form", state="visible", timeout=8000)
+            page.wait_for_function("() => (document.getElementById('sub-state')||{}).textContent && document.getElementById('sub-state').textContent.indexOf('Loading') === -1", timeout=8000)
+            check("settings section renders inside the studio", page.is_visible("#widget-form") and page.is_visible("#sub-state"))
+            page.click("a[href='/dashboard/studio?section=content']")
+
             # Deep links (the old routes redirect here with ?section=).
             page.goto("/dashboard/studio?section=library", wait_until="networkidle")
             page.wait_for_selector("a[href='/dashboard/studio?section=library'][aria-current='page']", timeout=8000)
