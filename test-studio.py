@@ -30,7 +30,7 @@ def check(label, ok, detail=""):
         print(f"  ok   {label}")
     else:
         results["fail"] += 1
-        print(f"  FAIL {label}  {detail}")
+        print(f"  FAIL {label}  {detail}".encode('ascii', 'replace').decode('ascii'))
 
 
 def skip(label, reason):
@@ -122,7 +122,7 @@ def main():
                   page.evaluate("() => { const r = document.querySelector('input[name=studio-theme]:checked'); return r && r.value; }") == "system")
 
             # Section switching.
-            sections = ["appearance", "position", "templates", "library", "installation", "content"]
+            sections = ["appearance", "position", "templates", "layouts", "installation", "content"]
             switched = True
             for name in sections:
                 page.click(f"a[href='/dashboard/studio?section={name}']")
@@ -141,8 +141,16 @@ def main():
 
             # Deep links (the old routes redirect here with ?section=).
             page.goto("/dashboard/studio?section=library", wait_until="networkidle")
-            page.wait_for_selector("a[href='/dashboard/studio?section=library'][aria-current='page']", timeout=8000)
-            check("deep link opens the requested section", page.get_attribute("a[href='/dashboard/studio?section=library']", "aria-current") == "page")
+            page.wait_for_selector("a[href='/dashboard/studio?section=templates'][aria-current='page']", timeout=8000)
+            check("library deep link opens colour templates", page.get_attribute("a[href='/dashboard/studio?section=templates']", "aria-current") == "page")
+            page.goto("/dashboard/studio?section=layouts", wait_until="networkidle")
+            page.wait_for_selector("#pane-layouts:not([hidden])", timeout=8000)
+            check("layouts deep link opens layouts section", page.locator("#pane-layouts").is_visible())
+            check("save bar hidden on layouts? editing sections show it", page.is_visible(".studio-bar"))
+            page.click("a[href='/dashboard/studio?section=settings']")
+            page.wait_for_timeout(300)
+            check("save bar hidden on settings", page.locator(".studio-bar").is_hidden())
+            check("preview hidden on settings", page.locator(".studio-preview").is_hidden())
 
             # In-app section switching is client-side and history-aware.
             page.goto("/dashboard/studio?section=content", wait_until="networkidle")
@@ -199,6 +207,7 @@ def main():
 
             # Reset restores the saved value.
             page.fill("#greeting", "Unsaved change")
+            page.click("#studio-menu-btn")
             page.click("#studio-reset")
             check("reset restores built-in defaults", page.input_value("#greeting") == "", page.input_value("#greeting"))
 
@@ -223,31 +232,119 @@ def main():
             host_pos = pos_frame.evaluate("() => document.getElementById('ai-chat-widget-root').getAttribute('data-position')")
             check("position change moves the widget", host_pos == "top-left", host_pos)
 
+            # Panel geometry for all four corners: correct side, below/above
+            # the launcher without overlap, and inside the preview viewport.
+            def panel_geom():
+                fr = [f for f in page.frames if "/dashboard/studio/preview" in f.url][0]
+                fr.evaluate("() => { if (window.PageAwareWidget && window.PageAwareWidget.open) window.PageAwareWidget.open(); }")
+                page.wait_for_timeout(400)
+                return fr.evaluate("""() => {
+                  const h = document.getElementById('ai-chat-widget-root');
+                  const p = h.shadowRoot.querySelector('.pw-panel').getBoundingClientRect();
+                  const l = h.shadowRoot.querySelector('.pw-launcher').getBoundingClientRect();
+                  return { pos: h.getAttribute('data-position'),
+                    pl: p.left, pr: p.right, pt: p.top, pb: p.bottom,
+                    ll: l.left, lr: l.right, lt: l.top, lb: l.bottom,
+                    iw: window.innerWidth, ih: window.innerHeight };
+                }""")
+            for label, posname in [(".studio-corner .br", "bottom-right"), (".studio-corner .bl", "bottom-left"),
+                                   (".studio-corner .tl", "top-left"), (".studio-corner .tr", "top-right")]:
+                prev_src = page.get_attribute("#studio-frame", "src")
+                page.click(label)
+                page.wait_for_function("(old) => document.getElementById('studio-frame').getAttribute('src') !== old",
+                                       arg=prev_src, timeout=5000)
+                page.wait_for_function("() => document.getElementById('preview-state').getAttribute('data-state') === 'ready'", timeout=10000)
+                g = panel_geom()
+                inside = g["pl"] >= -1 and g["pr"] <= g["iw"] + 1 and g["pt"] >= -1 and g["pb"] <= g["ih"] + 1
+                if posname == "bottom-right":
+                    ok = g["pos"] == posname and abs(g["pr"] - g["lr"]) <= 2 and g["pb"] < g["lt"]
+                elif posname == "bottom-left":
+                    ok = g["pos"] == posname and abs(g["pl"] - g["ll"]) <= 2 and g["pb"] < g["lt"]
+                elif posname == "top-left":
+                    ok = g["pos"] == posname and abs(g["pl"] - g["ll"]) <= 2 and g["pt"] > g["lb"]
+                else:
+                    ok = g["pos"] == posname and abs(g["pr"] - g["lr"]) <= 2 and g["pt"] > g["lb"]
+                check(f"panel geometry {posname}", bool(ok and inside), str(g))
+
+            # Direct launcher dragging in the preview (no pad).
+            check("custom-position pad removed", page.locator("#pos-pad").count() == 0)
+            fr = [f for f in page.frames if "/dashboard/studio/preview" in f.url][0]
+            def launcher_centre(frame):
+                return frame.evaluate("""() => {
+                  const h = document.getElementById('ai-chat-widget-root');
+                  const l = h.shadowRoot.querySelector('.pw-launcher').getBoundingClientRect();
+                  const fr = window.frameElement.getBoundingClientRect();
+                  const sx = fr.width / window.innerWidth, sy = fr.height / window.innerHeight;
+                  return { x: fr.left + (l.left + l.width / 2) * sx, y: fr.top + (l.top + l.height / 2) * sy };
+                }""")
+            c0 = launcher_centre(fr)
+            cx, cy = c0["x"], c0["y"]
+            page.mouse.move(cx, cy)
+            page.mouse.down()
+            page.mouse.move(cx - 160, cy - 120, steps=12)
+            page.mouse.up()
+            page.wait_for_function("() => { const s = (document.getElementById('studio-snippet') || {}).textContent || ''; return s.indexOf('data-position=\"custom\"') !== -1 && s.indexOf('data-offset-x') !== -1; }", timeout=8000)
+            check("dragging preview launcher sets custom draft position", True)
+            drag_snippet = page.text_content("#studio-snippet") or ""
+            # Esc during a second drag restores the pre-drag position and
+            # leaves the saved draft offsets untouched, overlay removed.
+            page.wait_for_function("() => document.getElementById('preview-state').getAttribute('data-state') === 'ready'", timeout=10000)
+            page.wait_for_timeout(300)
+            fr = [f for f in page.frames if "/dashboard/studio/preview" in f.url][0]
+            c1 = launcher_centre(fr)
+            cx, cy = c1["x"], c1["y"]
+            page.mouse.move(cx, cy)
+            page.mouse.down()
+            page.mouse.move(cx + 90, cy + 60, steps=8)
+            page.keyboard.press("Escape")
+            page.mouse.up()
+            page.wait_for_timeout(400)
+            check("drag cancel removes overlay", fr.evaluate("() => !document.querySelector('[data-pw-drag-overlay]')"))
+            check("drag cancel leaves draft unchanged", (page.text_content("#studio-snippet") or "") == drag_snippet)
+
             # Template apply updates the shared draft + snippet, and shows state.
             page.click("a[href='/dashboard/studio?section=templates']")
             page.wait_for_selector("#pane-templates-body .studio-asset", timeout=8000)
             first = page.locator("#pane-templates-body .studio-asset").first
             tid = first.get_attribute("data-id")
-            first.locator("[data-claim]").click()
-            page.wait_for_selector(f".studio-asset[data-id='{tid}'] [data-apply]", timeout=8000)
-            check("claim shows in library", "In library" in page.locator(f".studio-asset[data-id='{tid}']").inner_text())
+            check("no Claim button on template cards", first.locator("[data-claim]").count() == 0)
+            first.click()
+            page.wait_for_selector("#asset-preview-bar:not(.hidden)", timeout=8000)
+            check("card click previews template", "Previewing" in (page.text_content("#asset-preview-text") or ""))
+            page.click("#asset-preview-cancel")
+            page.wait_for_selector("#asset-preview-bar.hidden", state="attached", timeout=8000)
+            first.click()
+            page.wait_for_selector("#asset-preview-bar:not(.hidden)", timeout=8000)
             layout_before = page.input_value("#layout-select")
             page.locator(f".studio-asset[data-id='{tid}'] [data-apply]").click()
             page.wait_for_function("() => (document.getElementById('studio-snippet')||{}).textContent.indexOf('data-color-accent') !== -1", timeout=8000)
             tpl_snippet = (page.text_content("#studio-snippet") or "").lower()
             check("template apply updates snippet", "#2f6f8f" in tpl_snippet, tpl_snippet[:90])
+            page.wait_for_function(f"() => (document.querySelector(\".studio-asset[data-id='{tid}']\")||{{}}).innerText?.includes('Applied')", timeout=8000)
             check("template apply shows applied state", "Applied" in page.locator(f".studio-asset[data-id='{tid}']").inner_text())
-            check("undo layout control shown", page.is_visible("#studio-undo-layout"))
+            check("colour template does not change layout", page.input_value("#layout-select") == layout_before,
+                  page.input_value("#layout-select") + " vs " + layout_before)
+            page.click("#studio-menu-btn")
+            check("undo layout control shown in menu", page.is_visible("#studio-undo-layout"))
             page.click("#studio-undo-layout")
             check("undo layout restores previous layout", page.input_value("#layout-select") == layout_before,
                   page.input_value("#layout-select"))
 
-            # Library apply actually applies to the draft.
-            page.click("a[href='/dashboard/studio?section=library']")
-            page.wait_for_selector("#pane-library-body .studio-asset", timeout=8000)
-            page.locator("#pane-library-body .studio-asset").first.locator("[data-apply]").click()
+            # My library filter (colour-scoped) + layout apply marks dirty.
+            page.click("a[href='/dashboard/studio?section=templates']")
+            page.wait_for_selector("#pane-templates-body .studio-asset", timeout=8000)
+            page.check("#mine-templates")
+            page.wait_for_timeout(300)
+            mine_count = page.locator("#pane-templates-body .studio-asset").count()
+            check("My library filter scoped to colour templates", mine_count >= 1, str(mine_count))
+            page.uncheck("#mine-templates")
+            page.click("a[href='/dashboard/studio?section=layouts']")
+            page.wait_for_selector("#pane-layouts-body .studio-asset", timeout=8000)
+            check("layouts page shows only layouts", page.locator("#pane-layouts-body .studio-asset").count() >= 1 and
+                  page.locator("#pane-templates-body .studio-asset").first.is_visible() == False)
+            page.locator("#pane-layouts-body .studio-asset").first.locator("[data-apply]").click()
             page.wait_for_function("() => document.getElementById('studio-status').textContent.indexOf('Applied') !== -1", timeout=8000)
-            check("library apply marks draft dirty", page.get_attribute("#preview-mode", "data-mode") == "draft")
+            check("layout apply marks draft dirty", page.get_attribute("#preview-mode", "data-mode") == "draft")
 
             # --- page styles ---
             page.click("a[href='/dashboard/studio?section=pages']")
@@ -311,13 +408,18 @@ def main():
             check("JS copy button copies console snippet", len(copied) >= 2 and "createElement('script')" in copied[1], str(copied)[1][:90] if len(copied) > 1 else "")
             check("copy feedback announced", "copied" in page.inner_text("#copy-status").lower(), page.inner_text("#copy-status"))
 
-            # Desktop preview is proportionally scaled.
+            # Desktop preview is proportionally scaled (preview visible here).
+            page.click("a[href='/dashboard/studio?section=content']")
+            page.wait_for_timeout(300)
             scale_desktop = page.eval_on_selector(".studio-frame-scaler", "el => getComputedStyle(el).transform")
             a_desktop = float(scale_desktop.split("(")[1].split(",")[0]) if scale_desktop.startswith("matrix(") else 1
             check("desktop preview is scaled", 0 < a_desktop < 1, scale_desktop)
 
             # Layout, shape, theme lock, custom position, undo, search.
             page.click("a[href='/dashboard/studio?section=appearance']")
+            page.click("#ap-tab-shape")
+            page.wait_for_selector("#ap-pane-shape:not([hidden])", timeout=5000)
+            check("shape & layout sub-tab shown", page.is_visible("#layout-select"))
             page.select_option("#layout-select", "poster")
             page.wait_for_function("() => (document.getElementById('studio-snippet')||{}).textContent.indexOf('data-layout=\"poster\"') !== -1", timeout=5000)
             check("layout updates snippet", True)

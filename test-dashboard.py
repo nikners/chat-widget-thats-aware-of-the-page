@@ -127,9 +127,9 @@ def main():
             page.select_option("#widget-select", widget1)
 
             # summary with seeded event (default 7d)
-            page.wait_for_function("document.querySelectorAll('#cards .card').length >= 8", timeout=8000)
+            page.wait_for_function("document.querySelectorAll('#cards .card').length >= 6", timeout=8000)
             cards = (page.text_content("#cards") or "").lower()
-            check("summary renders cards", "conversations" in cards and "messages" in cards and "max latency" in cards, cards[:160])
+            check("summary renders cards", "conversations" in cards and "messages" in cards and "avg latency" in cards, cards[:160])
             page.wait_for_function("document.querySelector('#pages') && document.querySelectorAll('#pages li').length > 0", timeout=8000)
             check("summary shows hashed pages", re.search(r"[0-9a-f]{32}", page.inner_text("#pages")) is not None)
 
@@ -159,6 +159,20 @@ def main():
             check("CSV has section/label/value rows",
                   csv.splitlines()[0] == "section,label,value" and "totals,conversations" in csv, csv[:80])
 
+            # Analytics page (canonical): no account card, no second sign-out,
+            # embed is a status row, daily chart present.
+            check("analytics has no second sign out", page.locator("#logout-2").count() == 0)
+            check("analytics hides account panel", page.locator("#account-panel").is_hidden())
+            check("analytics shows embed status row", "Embed status" in (page.inner_text("#embed-body") or ""))
+            check("daily chart container renders", page.locator("#daily-chart").count() == 1)
+            check("range segmented control present", page.is_visible("#range-7d") and page.is_visible("#range-30d"))
+
+            # Legacy combined dashboard keeps embed/rotate management.
+            page.goto("/dashboard", wait_until="domcontentloaded")
+            page.wait_for_selector("#view-app:not(.hidden)", timeout=8000)
+            page.wait_for_function("document.querySelectorAll('#widget-select option').length >= 2", timeout=8000)
+            page.select_option("#widget-select", widget1)
+            page.wait_for_selector("#rotate-btn", timeout=8000)
             # embed panel placeholder before rotation
             check("embed placeholder before rotate", page.is_visible("#rotate-btn") and page.is_hidden("#copy-btn"))
             snippet_pre = page.inner_text("#snippet")
@@ -170,7 +184,7 @@ def main():
             page.click("#refresh")
             page.wait_for_function("document.querySelectorAll('#pages li').length > 0", timeout=8000)
             check("empty range shows no page activity", "no page activity" in page.inner_text("#pages"))
-            check("empty range shows zero messages", "0" in page.inner_text("#cards"))
+            check("empty range shows dashed placeholder", "No data in this range" in page.inner_text("#cards"))
 
             # back to a wide range with data
             page.fill("#from", "2020-01-01")

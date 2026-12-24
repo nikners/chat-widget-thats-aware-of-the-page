@@ -289,8 +289,8 @@ async function main() {
     // Duplicate pages now redirect into the single Studio editor.
     const redirects = {
       '/dashboard/templates': '/dashboard/studio?section=templates',
-      '/dashboard/layouts': '/dashboard/studio?section=templates',
-      '/dashboard/library': '/dashboard/studio?section=library',
+      '/dashboard/layouts': '/dashboard/studio?section=layouts',
+      '/dashboard/library': '/dashboard/studio?section=templates&filter=mine',
       '/dashboard/customize/text': '/dashboard/studio?section=content',
       '/dashboard/customize/position': '/dashboard/studio?section=position',
       '/dashboard/customize/theme': '/dashboard/studio?section=appearance',

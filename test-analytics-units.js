@@ -328,7 +328,7 @@ check('renderer returns a full terminal page', () => {
   assert.equal(html.includes('<!doctype html>'), true);
   assert.equal(html.includes('id="view-login"'), true);
   assert.equal(html.includes('id="widget-select"'), true);
-  assert.equal(html.includes('rotate embed key'), true);
+  assert.equal(html.includes('Rotate embed key'), true);
   assert.equal(html.includes('aria-live'), true);
   assert.equal(html.includes('prefers-reduced-motion'), true);
 });
@@ -392,6 +392,33 @@ check('rotateEmbedKey keeps identity and rotates the hash', () => {
   const widgets = [rotated.widget];
   assert.equal(store.verifyWidget(widgets, { widgetId: created.widget.id, embedKey: created.embedKey, origin: 'https://a.example' }).ok, false);
   assert.equal(store.verifyWidget(widgets, { widgetId: created.widget.id, embedKey: rotated.embedKey, origin: 'https://a.example' }).ok, true);
+});
+
+check('daily series: UTC zero-fill, unique sessions, feedback, range filter', () => {
+  const ev = (type, at, extra) => ({ widgetId: 'w_1', eventType: type, createdAt: at, status: 200, durationMs: 10, ...extra });
+  const events = [
+    ev('chat', '2026-01-01T10:00:00Z', { sessionHash: 's1' }),
+    ev('chat', '2026-01-01T11:00:00Z', { sessionHash: 's1' }),
+    ev('chat', '2026-01-01T12:00:00Z', { sessionHash: 's2' }),
+    ev('chat', '2026-01-03T09:00:00Z', { sessionHash: 's1' }),
+    ev('feedback', '2026-01-03T10:00:00Z', { feedbackRating: 'up' }),
+    ev('feedback', '2026-01-03T11:00:00Z', { feedbackRating: 'down' }),
+    ev('chat', '2025-12-31T23:00:00Z', { sessionHash: 'old' }),
+  ];
+  const s = store.computeSummary(events, 'w_1', { from: '2026-01-01T00:00:00.000Z', to: '2026-01-03T23:59:59.999Z' });
+  assert.deepEqual(s.daily.map((d) => d.date), ['2026-01-01', '2026-01-02', '2026-01-03']);
+  assert.deepEqual(s.daily[0], { date: '2026-01-01', conversations: 2, messages: 3, feedbackUp: 0, feedbackDown: 0 });
+  assert.deepEqual(s.daily[1], { date: '2026-01-02', conversations: 0, messages: 0, feedbackUp: 0, feedbackDown: 0 });
+  assert.deepEqual(s.daily[2], { date: '2026-01-03', conversations: 1, messages: 1, feedbackUp: 1, feedbackDown: 1 });
+  assert.equal(s.totals.messages, 4);
+});
+check('daily series: empty range and empty events', () => {
+  const s = store.computeSummary([], 'w_1', { from: '2026-01-02T00:00:00.000Z', to: '2026-01-01T00:00:00.000Z' });
+  assert.deepEqual(s.daily, []);
+  const empty = store.computeSummary([], 'w_1', { from: '2026-01-01T00:00:00.000Z', to: '2026-01-02T23:59:59.999Z' });
+  assert.equal(empty.daily.length, 2);
+  assert.equal(empty.daily[0].conversations, 0);
+  assert.deepEqual(store.computeDaily([], NaN, NaN), []);
 });
 
 run();

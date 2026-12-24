@@ -1309,11 +1309,6 @@
     /* --- panel ------------------------------------------------------ */
     '.pw-panel {',
     '  position: absolute; right: 0; bottom: 68px; width: 380px;',
-    /* Panel opens away from the launcher's corner. */
-    ':host([data-position^="top"]) .pw-panel { top: 68px; bottom: auto; }',
-    ':host([data-position$="left"]) .pw-panel { left: 0; right: auto; }',
-    ':host([data-position^="top"]) .pw-tip { top: 4.5rem; bottom: auto; }',
-    ':host([data-position^="top"]) .pw-jump { top: 4.4rem; bottom: auto; }',
     '  max-width: calc(100vw - 32px); height: 560px;',
     '  max-height: calc(100vh - 120px);',
     '  background: var(--pw-bg); border-radius: 0; box-shadow: none;',
@@ -1333,6 +1328,18 @@
     '    display 250ms allow-discrete;',
     '}',
     '@starting-style { .pw-panel.open { opacity: 0; transform: translateY(20px); } }',
+    /* Panel opens away from the launcher corner (56px launcher + 12px gap),
+       never overlapping it and clamped to the viewport width:
+       bottom-right -> left of launcher, bottom-aligned;
+       bottom-left  -> right of launcher, bottom-aligned;
+       top-right    -> left of launcher, below it;
+       top-left     -> right of launcher, below it. */
+    ':host([data-position="bottom-right"]) .pw-panel { left: auto; right: 0; top: auto; bottom: 68px; }',
+    ':host([data-position="bottom-left"]) .pw-panel { left: 0; right: auto; top: auto; bottom: 68px; }',
+    ':host([data-position="top-right"]) .pw-panel { left: auto; right: 0; top: 68px; bottom: auto; }',
+    ':host([data-position="top-left"]) .pw-panel { left: 0; right: auto; top: 68px; bottom: auto; }',
+    ':host([data-position^="top"]) .pw-tip { top: 4.5rem; bottom: auto; }',
+    ':host([data-position^="top"]) .pw-jump { top: 4.4rem; bottom: auto; }',
 
     /* --- header ----------------------------------------------------- */
     '.pw-header {',
@@ -1690,7 +1697,9 @@
     '}',
 
     '@media (max-width: 480px) {',
-    '  .pw-panel { width: calc(100vw - 24px); height: calc(100vh - 100px); right: -4px; }',
+    '  .pw-panel { width: calc(100vw - 24px); height: calc(100vh - 100px); }',
+    '  :host([data-position="bottom-left"]) .pw-panel, :host([data-position="top-left"]) .pw-panel, :host([data-position="custom"][data-panel-x="left"]) .pw-panel { left: 0; right: auto; }',
+    '  :host([data-position="bottom-right"]) .pw-panel, :host([data-position="top-right"]) .pw-panel, :host([data-position="custom"][data-panel-x="right"]) .pw-panel { right: 0; left: auto; }',
     '}',
 
     /* --- opt-in shape, layout and custom position (default untouched) --- */

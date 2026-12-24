@@ -57,7 +57,7 @@ def main():
             page.on("pageerror", lambda e: None)
 
             # Unauthenticated: login page with both token and customer forms.
-            resp = page.goto("/dashboard/analytics", wait_until="domcontentloaded")
+            resp = page.goto("/dashboard", wait_until="domcontentloaded")
             check("unauth dashboard is 401 login page", resp is not None and resp.status == 401, str(resp.status if resp else None))
             check("customer signup form present", page.is_visible("#customer-form"))
             check("admin token form hidden from customers", page.locator("#login-form").count() == 0)

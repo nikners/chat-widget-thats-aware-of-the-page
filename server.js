@@ -1823,7 +1823,9 @@ ${entitled ? '' : '<div class="ui-alert ui-alert--warn" role="status"><strong>Su
       <a class="ui-btn ui-btn--sm" href="/dashboard/studio">Studio</a>
       <a class="ui-btn ui-btn--sm" href="/dashboard/analytics">Analytics</a>
       <a class="ui-btn ui-btn--sm" href="/dashboard/templates">Templates</a>
-      <a class="ui-btn ui-btn--sm" href="/dashboard/settings">Settings</a>
+      <a class="ui-btn ui-btn--sm" href="/dashboard/studio?section=library">Library</a>
+      <a class="ui-btn ui-btn--sm" href="/dashboard/studio?section=installation">Installation</a>
+      <a class="ui-btn ui-btn--sm" href="/dashboard/studio?section=settings">Settings</a>
     </div>
   </section>
 </div>`;
@@ -2533,6 +2535,9 @@ function handleTemplatesList(req, res) {
     out[id] = { ...claim, template: template ? {
       id: template.id, name: template.name, category: template.category,
       summary: template.summary, theme: template.theme,
+      kind: template.kind || (template.colors ? 'colour' : 'layout'),
+      colors: template.colors || null, design: template.design || null,
+      palette: template.palette || null,
     } : null };
   }
   const widgets = analytics.latestWidgets(analytics.readJsonl(ANALYTICS_PATHS.widgetsFile))
@@ -3119,7 +3124,7 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (pathname === '/dashboard/library' && req.method === 'GET') {
-    redirect(res, '/dashboard/studio?section=library');
+    redirect(res, '/dashboard/studio?section=templates&filter=mine');
     return;
   }
   if (pathname === '/dashboard/settings' && req.method === 'GET') {
@@ -3151,7 +3156,7 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (pathname === '/dashboard/layouts' && req.method === 'GET') {
-    redirect(res, '/dashboard/studio?section=templates');
+    redirect(res, '/dashboard/studio?section=layouts');
     return;
   }
   const customizeMatch = req.method === 'GET' && /^\/dashboard\/customize\/(text|position|theme|colors)$/.exec(pathname);
