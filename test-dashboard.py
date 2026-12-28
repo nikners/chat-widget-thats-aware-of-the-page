@@ -103,7 +103,10 @@ def main():
                 headers={"Origin": BASE},
             )
             check("seed chat accepted", seed.status == 200, str(seed.status))
-            time.sleep(0.6)  # let the fire-and-forget event land
+            # Seed one flagged (down) feedback so the review action is shown.
+            api.post("/api/feedback", data={"rating": "down", "comment": "Needs work",
+                                            "widgetId": widget1, "embedKey": key1}, headers={"Origin": BASE})
+            time.sleep(0.6)  # let the fire-and-forget events land
 
             # --- unauthenticated: 401 login page, no data ---
             resp = page.goto("/dashboard/analytics", wait_until="domcontentloaded")
@@ -184,7 +187,8 @@ def main():
             page.click("#refresh")
             page.wait_for_function("document.querySelectorAll('#pages li').length > 0", timeout=8000)
             check("empty range shows no page activity", "no page activity" in page.inner_text("#pages"))
-            check("empty range shows dashed placeholder", "No data in this range" in page.inner_text("#cards"))
+            check("empty range shows KPI tiles and chart placeholder",
+                  page.locator("#cards .card").count() == 8 and "Daily activity will appear here" in page.inner_text("#daily-chart"))
 
             # back to a wide range with data
             page.fill("#from", "2020-01-01")

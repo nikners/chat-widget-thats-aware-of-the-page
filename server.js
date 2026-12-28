@@ -1760,10 +1760,27 @@ function renderOverviewHtml({ user, ent, widgets }) {
   const end = sub && sub.currentPeriodEnd ? new Date(sub.currentPeriodEnd).toLocaleDateString() : null;
   const entitled = ent.entitled;
   const hasWidget = widgets.length > 0;
-  const widgetRows = widgets.map((w) => '<li style="display:flex;justify-content:space-between;gap:1rem;align-items:baseline">' +
+  const widgetRows = widgets.map((w) => '<li style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:.5rem 1rem;align-items:center">' +
     '<span><strong>' + ui.escapeHtml(w.name || 'Untitled') + '</strong><br>' +
-    '<span class="ui-mono" style="font-size:.7rem;color:var(--ui-muted)">' + ui.escapeHtml(w.id) + '</span></span>' +
+    '<button type="button" class="ov-copy-id ui-mono" data-widget-id="' + ui.escapeHtml(w.id) + '" title="Copy widget ID" aria-label="Copy widget ID ' + ui.escapeHtml(w.id) + '" style="font-size:12px;color:var(--ui-muted);background:none;border:0;padding:.2rem 0;cursor:pointer;min-height:44px">' +
+    ui.escapeHtml(w.id) + ' <span aria-hidden="true">⧉</span></button></span>' +
     '<span class="ui-badge ' + (w.status === 'active' ? 'ui-badge--good' : 'ui-badge--warn') + '">' + ui.escapeHtml(w.status || 'unknown') + '</span></li>').join('');
+
+  const steps = [
+    [hasWidget, 'Widget created', 'in <a href="/dashboard/studio?section=settings">Settings</a>'],
+    [entitled, 'Plan active', 'your subscription is active'],
+    [false, 'Embed installed', 'copy the snippet from <a href="/dashboard/studio?section=installation">Installation</a>'],
+    [false, 'First conversation', 'activity appears in <a href="/dashboard/analytics">Analytics</a>'],
+  ];
+  const allDone = steps.every((s) => s[0]);
+  const gettingStarted = allDone ? '' : `
+<section class="ui-card" style="margin-bottom:1.25rem">
+  <h2 style="font-size:1.1rem;margin:0 0 .75rem">Getting started</h2>
+  <ul class="ov-steps">
+    ${steps.map(([done, title, note]) => '<li class="' + (done ? 'done' : '') + '"><span aria-hidden="true">' + (done ? '✓' : '○') +
+      '</span> <strong>' + title + '</strong> — ' + note + '</li>').join('')}
+  </ul>
+</section>`;
 
   const body = `
 <div class="ui-spread" style="margin-bottom:1.25rem">
@@ -1779,56 +1796,39 @@ ${entitled ? '' : '<div class="ui-alert ui-alert--warn" role="status"><strong>Su
   ui.escapeHtml(ent.reason || 'no_subscription') + '). <a href="/dashboard">Renew in the dashboard</a>.</div>'}
 
 <div class="ui-grid" style="margin-bottom:1.25rem">
-  <section class="ui-card"><p class="ui-mono" style="font-size:.6rem;letter-spacing:.1em;text-transform:uppercase;color:var(--ui-muted);margin:0">Subscription</p>
+  <section class="ui-card"><p class="ui-kicker">Subscription</p>
     <h3 style="margin:.35rem 0 .2rem">${entitled ? 'Active' : 'Blocked'}</h3>
-    <p class="muted" style="margin:0;font-size:.85rem">${sub ? ui.escapeHtml(sub.status) + (end ? ' · until ' + ui.escapeHtml(end) : '') : 'No subscription yet.'}</p></section>
-  <section class="ui-card"><p class="ui-mono" style="font-size:.6rem;letter-spacing:.1em;text-transform:uppercase;color:var(--ui-muted);margin:0">Widgets</p>
+    <p class="muted" style="margin:0;font-size:13px">${sub ? ui.escapeHtml(sub.status) + (end ? ' · until ' + ui.escapeHtml(end) : '') : 'No subscription yet.'}</p></section>
+  <section class="ui-card"><p class="ui-kicker">Widgets</p>
     <h3 style="margin:.35rem 0 .2rem">${widgets.length}</h3>
-    <p class="muted" style="margin:0;font-size:.85rem">${hasWidget ? 'Embeds owned by this account.' : 'Create your first widget.'}</p></section>
-  <section class="ui-card"><p class="ui-mono" style="font-size:.6rem;letter-spacing:.1em;text-transform:uppercase;color:var(--ui-muted);margin:0">Embed</p>
+    <p class="muted" style="margin:0;font-size:13px">${hasWidget ? 'Embeds owned by this account.' : 'Create your first widget.'}</p></section>
+  <section class="ui-card"><p class="ui-kicker">Embed</p>
     <h3 style="margin:.35rem 0 .2rem">${hasWidget ? 'Ready' : 'Not set up'}</h3>
-    <p class="muted" style="margin:0;font-size:.85rem">${hasWidget ? 'Copy the snippet from Settings.' : 'Create a widget to get a snippet.'}</p></section>
+    <p class="muted" style="margin:0;font-size:13px">${hasWidget ? 'Copy the snippet from <a href="/dashboard/studio?section=installation">Installation</a>.' : 'Create a widget to get a snippet.'}</p></section>
 </div>
 
-<section class="ui-card" style="margin-bottom:1.25rem">
-  <h2 style="font-size:1.1rem;margin:0 0 .75rem">Getting started</h2>
-  <ol class="ui-steps">
-    <li><strong>Create a widget</strong> in <a href="/dashboard/settings">Settings</a>.</li>
-    <li><strong>Customise it</strong> in the <a href="/dashboard/studio">Widget Studio</a> (text, theme, position, colours, layouts).</li>
-    <li><strong>Embed it</strong> with the snippet from Settings.</li>
-    <li><strong>See the results</strong> in <a href="/dashboard/analytics">Analytics</a>.</li>
-  </ol>
-</section>
+${gettingStarted}
 
-<section class="ui-card" style="margin-bottom:1.25rem">
-  <div class="ui-spread" style="margin-bottom:.6rem"><h2 style="font-size:1.1rem;margin:0">Your widgets</h2><a class="ui-btn ui-btn--sm" href="/dashboard/settings">Manage</a></div>
+<section class="ui-card">
+  <div class="ui-spread" style="margin-bottom:.6rem"><h2 style="font-size:1.1rem;margin:0">Your widgets</h2><a class="ui-btn ui-btn--sm" href="/dashboard/studio?section=settings">Manage</a></div>
   ${hasWidget
     ? '<ul class="ui-list">' + widgetRows + '</ul>'
-    : '<div class="ui-empty"><p style="margin:0 0 .75rem"><strong>Create your first widget.</strong> Nothing to embed yet.</p><a class="ui-btn ui-btn--primary" href="/dashboard/settings">Create widget</a></div>'}
+    : '<div class="ui-empty"><p style="margin:0 0 .75rem"><strong>Create your first widget.</strong> Nothing to embed yet.</p><a class="ui-btn ui-btn--primary" href="/dashboard/studio?section=settings">Create widget</a></div>'}
 </section>
+<p id="ov-copy-status" class="ui-help" role="status" aria-live="polite" style="min-height:1.2em"></p>`;
 
-<div class="ui-grid">
-  <section class="ui-card">
-    <h2 style="font-size:1.1rem;margin:0 0 .6rem">What&rsquo;s new</h2>
-    <ul class="ui-list">
-      <li>Five named widget layouts: pinned, poster, chat, mono and ledger.</li>
-      <li>Curated colour templates and layout presets in your library.</li>
-      <li>Widget Studio with a live preview, shape and position controls.</li>
-      <li>Light, dark or system dashboard appearance.</li>
-    </ul>
-  </section>
-  <section class="ui-card">
-    <h2 style="font-size:1.1rem;margin:0 0 .6rem">Shortcuts</h2>
-    <div class="ui-row">
-      <a class="ui-btn ui-btn--sm" href="/dashboard/studio">Studio</a>
-      <a class="ui-btn ui-btn--sm" href="/dashboard/analytics">Analytics</a>
-      <a class="ui-btn ui-btn--sm" href="/dashboard/templates">Templates</a>
-      <a class="ui-btn ui-btn--sm" href="/dashboard/studio?section=library">Library</a>
-      <a class="ui-btn ui-btn--sm" href="/dashboard/studio?section=installation">Installation</a>
-      <a class="ui-btn ui-btn--sm" href="/dashboard/studio?section=settings">Settings</a>
-    </div>
-  </section>
-</div>`;
+  const script = `(function(){
+  document.querySelectorAll('.ov-copy-id').forEach(function(b){
+    b.addEventListener('click',function(){
+      var txt=b.getAttribute('data-widget-id')||'';
+      var out=document.getElementById('ov-copy-status');
+      function say(ok){ if(out) out.textContent=ok?'Widget ID copied.':'Copy failed; select the ID to copy it manually.'; }
+      if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(txt).then(function(){say(true);},function(){say(exec(txt));});}
+      else say(exec(txt));
+    });
+  });
+  function exec(t){try{var a=document.createElement('textarea');a.value=t;a.style.position='fixed';a.style.top='-1000px';document.body.appendChild(a);a.select();var ok=document.execCommand('copy');a.remove();return ok;}catch(e){return false;}}
+})();`;
 
   return ui.shell({
     title: 'Overview · Dashboard',
@@ -1839,6 +1839,8 @@ ${entitled ? '' : '<div class="ui-alert ui-alert--warn" role="status"><strong>Su
     nav: dashNav.SHELL_NAV,
     brandHref: dashNav.SHELL_BRAND.brandHref,
     brandLabel: dashNav.SHELL_BRAND.brandLabel,
+    userMenu: true,
+    script,
   });
 }
 
@@ -2230,6 +2232,12 @@ function settingsParts() {
   </section>
 
   <section class="ui-card">
+    <h2 style="font-size:1.1rem">Your widgets</h2>
+    <ul class="ui-list" id="settings-widgets"><li class="ui-muted">Loading…</li></ul>
+    <p class="ui-help">Manage appearance and embed snippets in <a href="/dashboard/studio">Widget Studio</a>.</p>
+  </section>
+
+  <section class="ui-card">
     <h2 style="font-size:1.1rem">Create a widget</h2>
     <form id="widget-form">
       <label class="ui-field" for="w-name"><span>Name</span>
@@ -2286,15 +2294,6 @@ function settingsParts() {
     box.textContent = 'Status: ' + (sub && sub.status) + ' · expires ' + end +
       (sub && sub.cancelAtPeriodEnd ? ' · cancellation scheduled' : '') +
       (sub && sub.paymentMethod ? ' · payment ' + sub.paymentMethod.label : '');
-    if (sub && sub.cancelAtPeriodEnd) {
-      var resume = button('sub-resume', 'Resume renewal');
-      resume.addEventListener('click', function () { act('/api/subscription/resume', 'Renewal resumed.'); });
-      actions.appendChild(resume);
-    } else {
-      var cancel = button('sub-cancel', 'Cancel at period end');
-      cancel.addEventListener('click', function () { act('/api/subscription/cancel', 'Cancellation scheduled. Access continues until period end.'); });
-      actions.appendChild(cancel);
-    }
     var method = button('sub-method', 'Change payment method');
     method.addEventListener('click', function () {
       var label = window.prompt('New fake payment label:', 'Demo card');
@@ -2304,8 +2303,35 @@ function settingsParts() {
       });
     });
     actions.appendChild(method);
+    if (sub && sub.cancelAtPeriodEnd) {
+      var resume = button('sub-resume', 'Resume renewal');
+      resume.addEventListener('click', function () { act('/api/subscription/resume', 'Renewal resumed.'); });
+      actions.appendChild(resume);
+    } else {
+      var cancel = button('sub-cancel', 'Cancel at period end', 'ui-btn--danger');
+      cancel.addEventListener('click', function () { act('/api/subscription/cancel', 'Cancellation scheduled. Access continues until period end.'); });
+      actions.appendChild(cancel);
+    }
+  }
+  function loadWidgets() {
+    var box = document.getElementById('settings-widgets'); if (!box) return;
+    api('/dashboard/api/widgets').then(function (r) {
+      if (!r.ok) { box.innerHTML = '<li class="ui-muted">Could not load widgets.</li>'; return; }
+      var list = (r.data && r.data.widgets) || [];
+      if (!list.length) { box.innerHTML = '<li class="ui-muted">No widgets yet. Create one here.</li>'; return; }
+      box.innerHTML = '';
+      list.forEach(function (w) {
+        var li = document.createElement('li');
+        li.style.cssText = 'display:flex;justify-content:space-between;gap:.6rem;align-items:center;flex-wrap:wrap';
+        var name = document.createElement('span'); name.textContent = w.name || 'Untitled';
+        var badge = document.createElement('span'); badge.className = 'ui-badge ' +
+          (w.status === 'active' ? 'ui-badge--good' : 'ui-badge--warn'); badge.textContent = w.status || 'unknown';
+        li.appendChild(name); li.appendChild(badge); box.appendChild(li);
+      });
+    });
   }
   function load() {
+    loadWidgets();
     api('/dashboard/api/me').then(function (r) {
       if (r.status === 401) { window.location.href = '/login'; return; }
       if (!r.ok) { say('Could not load account.'); return; }
