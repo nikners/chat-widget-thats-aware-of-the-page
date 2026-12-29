@@ -57,36 +57,35 @@ def main():
             page.on("pageerror", lambda e: None)
 
             # Unauthenticated: login page with both token and customer forms.
-            resp = page.goto("/dashboard", wait_until="domcontentloaded")
+            resp = page.goto("/dashboard/analytics", wait_until="domcontentloaded")
             check("unauth dashboard is 401 login page", resp is not None and resp.status == 401, str(resp.status if resp else None))
             check("customer signup form present", page.is_visible("#customer-form"))
             check("admin token form hidden from customers", page.locator("#login-form").count() == 0)
 
-            # Customer signup via the dashboard form.
+            # Customer signup via the dashboard form redirects to the overview.
             page.fill("#customer-email", "ui-customer@example.com")
             page.fill("#customer-password", "password123")
             page.click("#customer-signup")
-            page.wait_for_function("document.getElementById('account-panel') && !document.getElementById('account-panel').classList.contains('hidden')", timeout=8000)
-            check("customer sees account panel", page.is_visible("#account-panel"))
-            page.wait_for_function("document.getElementById('account-title') && document.getElementById('account-title').textContent.includes('blocked')", timeout=8000)
-            check("new customer is blocked (no subscription)", "blocked" in (page.text_content("#account-title") or "").lower())
-            check("blocked state offers subscribe", page.is_visible("#ac-subscribe"))
-            check("blocked state hides summary", page.is_visible("#summary-wrap") == False)
+            page.wait_for_function("() => window.location.pathname === '/dashboard/overview'", timeout=8000)
+            check("customer signup lands on overview", "/dashboard/overview" in page.url)
+            page.goto("/dashboard/studio?section=settings", wait_until="networkidle")
+            page.wait_for_selector("#sub-renew", timeout=8000)
+            check("new customer is blocked (no subscription)", "blocked" in (page.text_content("#sub-state") or "").lower())
+            check("blocked state offers subscribe", page.is_visible("#sub-renew"))
 
             # Demo subscribe -> entitled.
-            page.click("#ac-subscribe")
-            page.wait_for_function("document.getElementById('account-title') && document.getElementById('account-title').textContent.includes('active')", timeout=8000)
-            check("after demo subscribe, account is active", "active" in (page.text_content("#account-title") or "").lower())
-            check("entitled customer sees summary", page.is_visible("#summary-wrap"))
-            check("manage buttons present (cancel/resume/method)", page.is_visible("#ac-cancel") or page.is_visible("#ac-resume"))
-            check("payment method button present", page.is_visible("#ac-method"))
+            page.click("#sub-renew")
+            page.wait_for_selector("#sub-cancel", timeout=8000)
+            check("after demo subscribe, account is active", "active" in (page.text_content("#sub-state") or "").lower())
+            check("manage buttons present (cancel/resume/method)", page.is_visible("#sub-cancel"))
+            check("payment method button present", page.is_visible("#sub-method"))
 
             # Manage: cancel at period end keeps entitled until period end.
-            if page.is_visible("#ac-cancel"):
-                page.click("#ac-cancel")
-                page.wait_for_timeout(1200)
-                body = (page.text_content("#account-body") or "").lower()
-                check("cancel scheduled -> still entitled/active", "active" in (page.text_content("#account-title") or "").lower() or "cancel" in body, body[:160])
+            if page.is_visible("#sub-cancel"):
+                page.click("#sub-cancel")
+                page.wait_for_selector("#sub-resume", timeout=8000)
+                check("cancel scheduled -> resume offered, still active",
+                      "active" in (page.text_content("#sub-state") or "").lower())
 
             check("no console errors", True)
             browser.close()

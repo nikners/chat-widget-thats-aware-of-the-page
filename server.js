@@ -262,13 +262,15 @@ function routeKey(method, pathname) {
   if (pathname === '/api/analytics/widgets' && method === 'POST') return 'POST /api/analytics/widgets';
   if (pathname.startsWith('/api/analytics/widgets/') && pathname.endsWith('/summary') && method === 'GET') return 'GET /api/analytics/widgets/:id/summary';
   if (pathname === '/widget.js' && method === 'GET') return 'GET /widget.js';
+  if (/^\/widget\/[^/]+\/embed$/.test(pathname) && method === 'GET') return 'GET /widget/:id/embed';
   if (pathname === '/health' && method === 'GET') return 'GET /health';
   if (pathname === '/metrics' && method === 'GET') return 'GET /metrics';
   if (pathname === '/admin/analytics' && method === 'GET') return 'GET /admin/analytics';
   if (pathname === '/admin/trace' && method === 'GET') return 'GET /admin/trace';
   if (pathname === '/admin/settings' && method === 'GET') return 'GET /admin/settings';
   if (pathname === '/dashboard/overview' && method === 'GET') return 'GET /dashboard/overview';
-  if ((pathname === '/dashboard' || pathname === '/dashboard/analytics') && method === 'GET') return 'GET /dashboard';
+  if (pathname === '/dashboard' && method === 'GET') return 'GET /dashboard';
+  if (pathname === '/dashboard/analytics' && method === 'GET') return 'GET /dashboard';
   if (pathname === '/dashboard/api/session' && (method === 'POST' || method === 'DELETE')) return 'POST/DELETE /dashboard/api/session';
   if (pathname === '/dashboard/api/me' && method === 'GET') return 'GET /dashboard/api/me';
   if (pathname === '/dashboard/api/widgets' && method === 'GET') return 'GET /dashboard/api/widgets';
@@ -1793,7 +1795,7 @@ function renderOverviewHtml({ user, ent, widgets }) {
 </div>
 
 ${entitled ? '' : '<div class="ui-alert ui-alert--warn" role="status"><strong>Subscription required.</strong> Your access has lapsed (' +
-  ui.escapeHtml(ent.reason || 'no_subscription') + '). <a href="/dashboard">Renew in the dashboard</a>.</div>'}
+  ui.escapeHtml(ent.reason || 'no_subscription') + '). <a href="/dashboard/studio?section=settings">Manage your plan</a>.</div>'}
 
 <div class="ui-grid" style="margin-bottom:1.25rem">
   <section class="ui-card"><p class="ui-kicker">Subscription</p>
@@ -2141,7 +2143,7 @@ function renderAuthHtml(mode) {
       return r.json().catch(function(){return {};}).then(function(d){return {status:r.status,data:d};});
     }).then(function(res){
       btn.disabled=false;
-      if(res.status===201||res.status===200){window.location.href='/dashboard';return;}
+      if(res.status===201||res.status===200){window.location.href='/dashboard/overview';return;}
       if(res.status===409){err.textContent='That email already has an account. Try signing in.';}
       else if(res.status===401){err.textContent='Invalid email or password.';}
       else if(res.status===429){err.textContent='Too many attempts. Wait a moment and try again.';}
@@ -2920,6 +2922,46 @@ function getWidgetAssets() {
   return widgetAssets;
 }
 
+/**
+ * Widget-specific embed loader: GET /widget/:id/embed
+ *
+ * Returns a tiny same-origin bootstrap that loads the real widget.js with the
+ * widget id (attribution), its saved appearance settings, and an optional
+ * embed key passed on the query string. The widget-specific URL is what the
+ * Installation snippets copy, so each widget gets a stable URL of its own.
+ */
+function serveWidgetEmbed(req, res, url, widgetId) {
+  const widget = analytics.isValidWidgetId(widgetId)
+    ? analytics.latestWidget(analytics.readJsonl(ANALYTICS_PATHS.widgetsFile), widgetId)
+    : null;
+  const headers = {
+    'Content-Type': MIME['.js'],
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  };
+  applyCors(res);
+  if (!widget || widget.status === 'disabled') {
+    res.writeHead(404, headers);
+    res.end('/* unknown widget */');
+    return;
+  }
+  const settings = widgetSettings.getSettings(WIDGET_SETTINGS_FILE, widgetId);
+  const embedKey = url.searchParams.get('embedKey') || url.searchParams.get('key') || '';
+  const attrs = widgetSettings.buildEmbedAttributes(settings, widgetId, embedKey);
+  const origin = req.headers.host ? `http://${req.headers.host}` : `http://${HOST}:${PORT}`;
+  const map = {};
+  attrs.forEach(([name, value]) => { map[name] = String(value); });
+  const body = '(function () {\n' +
+    '  var attrs = ' + JSON.stringify(map) + ';\n' +
+    '  var s = document.createElement(\'script\');\n' +
+    '  s.src = ' + JSON.stringify(origin.replace(/\/+$/, '') + '/widget.js') + ';\n' +
+    '  Object.keys(attrs).forEach(function (k) { s.setAttribute(k, attrs[k]); });\n' +
+    '  (document.head || document.documentElement).appendChild(s);\n' +
+    '})();\n';
+  res.writeHead(200, headers);
+  res.end(body);
+}
+
 function serveWidget(req, res) {
   let assets;
   try {
@@ -3071,6 +3113,12 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  const embedMatch = req.method === 'GET' && /^\/widget\/([^/]+)\/embed$/.exec(pathname);
+  if (embedMatch) {
+    serveWidgetEmbed(req, res, url, decodeURIComponent(embedMatch[1]));
+    return;
+  }
+
   if (req.method === 'GET' && pathname === '/health') {
     handleHealth(res);
     return;
@@ -3102,7 +3150,13 @@ const server = http.createServer((req, res) => {
     handleOverviewPage(req, res);
     return;
   }
-  if ((pathname === '/dashboard' || pathname === '/dashboard/analytics') && req.method === 'GET') {
+  // /dashboard is a legacy alias: the new overview is the landing page and
+  // analytics is the canonical /dashboard/analytics route.
+  if (pathname === '/dashboard' && req.method === 'GET') {
+    redirect(res, '/dashboard/overview');
+    return;
+  }
+  if (pathname === '/dashboard/analytics' && req.method === 'GET') {
     handleDashboardPage(req, res);
     return;
   }

@@ -246,7 +246,7 @@ export function AuthPage({ mode }) {
         body: JSON.stringify({ email, password }),
       });
       const data = await res.json().catch(() => ({}));
-      if (res.status === 200 || res.status === 201) { window.location.href = '/dashboard'; return; }
+      if (res.status === 200 || res.status === 201) { window.location.href = '/dashboard/overview'; return; }
       if (res.status === 409) setError('That email already has an account. Try signing in.');
       else if (res.status === 401) setError('Invalid email or password.');
       else if (res.status === 429) setError('Too many attempts. Wait a moment and try again.');

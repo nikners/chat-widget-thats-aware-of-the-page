@@ -1,4 +1,4 @@
-"""Playwright checks for the customer dashboard (/dashboard/analytics).
+﻿"""Playwright checks for the customer dashboard (/dashboard/analytics).
 
 Spawns its own backend with ANALYTICS_MODE=demo and an isolated data dir, then
 drives the real UI: 401 login page, admin/owner login, widget list + summary,
@@ -170,90 +170,21 @@ def main():
             check("daily chart container renders", page.locator("#daily-chart").count() == 1)
             check("range segmented control present", page.is_visible("#range-7d") and page.is_visible("#range-30d"))
 
-            # Legacy combined dashboard keeps embed/rotate management.
-            page.goto("/dashboard", wait_until="domcontentloaded")
-            page.wait_for_selector("#view-app:not(.hidden)", timeout=8000)
-            page.wait_for_function("document.querySelectorAll('#widget-select option').length >= 2", timeout=8000)
-            page.select_option("#widget-select", widget1)
-            page.wait_for_selector("#rotate-btn", timeout=8000)
-            # embed panel placeholder before rotation
-            check("embed placeholder before rotate", page.is_visible("#rotate-btn") and page.is_hidden("#copy-btn"))
-            snippet_pre = page.inner_text("#snippet")
-            check("embed placeholder shows key placeholder", "ROTATE_TO_GET_KEY" in snippet_pre and widget1 in snippet_pre)
+            # Legacy /dashboard alias redirects to the new overview.
+            alias = page.request.get("/dashboard", max_redirects=0)
+            check("legacy /dashboard redirects to overview",
+                  alias.status == 302 and alias.headers.get("location", "").endswith("/dashboard/overview"),
+                  str(alias.status))
 
-            # empty range state
-            page.fill("#from", "2031-01-01")
-            page.fill("#to", "2031-01-02")
-            page.click("#refresh")
-            page.wait_for_function("document.querySelectorAll('#pages li').length > 0", timeout=8000)
-            check("empty range shows no page activity", "no page activity" in page.inner_text("#pages"))
-            check("empty range shows KPI tiles and chart placeholder",
-                  page.locator("#cards .card").count() == 8 and "Daily activity will appear here" in page.inner_text("#daily-chart"))
-
-            # back to a wide range with data
-            page.fill("#from", "2020-01-01")
-            page.fill("#to", "2035-12-31")
-            page.click("#refresh")
-            page.wait_for_function("document.querySelectorAll('#pages li').length > 0", timeout=8000)
-            check("wide range restores page activity", re.search(r"[0-9a-f]{32}", page.inner_text("#pages")) is not None)
-
-            # no owner tokens anywhere in the DOM
-            content = page.content()
-            check("no owner token in DOM (admin)", owner2 not in content and "ownerToken" not in content)
-
-            # --- rotate embed key ---
-            page.click("#rotate-btn")
-            check("rotate confirmation shown", page.is_visible("#rotate-confirm"))
-            page.click("#rotate-confirm-yes")
-            try:
-                page.wait_for_function("!document.querySelector('#rotate-result').classList.contains('hidden')", timeout=8000)
-            except Exception:
-                print("DEBUG rotate status:", repr((page.text_content("#status") or "")[:300]))
-                print("DEBUG rotate-result hidden:", page.eval_on_selector("#rotate-result", "el => el.classList.contains('hidden')"))
-                print("DEBUG snippet:", (page.text_content("#snippet") or "")[:200])
-                raise
-            snippet_after = page.inner_text("#snippet")
-            m = re.search(r'data-embed-key="([^"]+)"', snippet_after)
-            check("rotate populates snippet with new key", m is not None and m.group(1) != key1, snippet_after[:120])
-            new_key = m.group(1) if m else None
-            check("snippet has api base + widget id", f"{BASE}/widget.js" in snippet_after and widget1 in snippet_after)
-            check("copy enabled after rotate", page.is_visible("#copy-btn"))
-            check("rotation warning shown", "invalidated" in page.inner_text("#embed-body").lower())
-
-            # old key rejected, new key works
+            # Embed rotation remains available through the API (UI lives in Studio).
+            rot = page.request.post(f"/dashboard/api/widgets/{widget1}/embed-key/rotate", data={})
+            check("rotate endpoint succeeds", rot.status == 200 and rot.json().get("embedKey"), str(rot.status))
+            new_key = rot.json().get("embedKey")
+            check("new key differs from old", new_key != key1)
             old_chat = api.post("/api/chat", data={"message": "x", "pageContext": {"url": f"{BASE}/p", "mainContent": "body body body"}, "widgetId": widget1, "embedKey": key1}, headers={"Origin": BASE})
             check("old key rejected after rotate", old_chat.status == 403, str(old_chat.status))
             new_chat = api.post("/api/chat", data={"message": "x", "pageContext": {"url": f"{BASE}/p", "mainContent": "body body body"}, "widgetId": widget1, "embedKey": new_key}, headers={"Origin": BASE})
             check("new key works", new_chat.status == 200, str(new_chat.status))
-
-            # --- copy writes the snippet ---
-            page.click("#copy-btn")
-            # Wait for the *copy* toast text, not just visibility: the rotation
-            # toast may still be on screen when this check starts.
-            page.wait_for_function(
-                "() => { var t = document.getElementById('toast'); "
-                "return t && !t.classList.contains('hidden') && /copied/i.test(t.textContent || ''); }",
-                timeout=5000,
-            )
-            check("copy toast shown", "copied" in (page.text_content("#toast") or "").lower())
-            clip = page.evaluate("navigator.clipboard.readText()")
-            check("clipboard contains snippet with new key", new_key in clip and f"{BASE}/widget.js" in clip, clip[:120])
-
-            # --- copy fallback (execCommand) when clipboard API is unavailable ---
-            page.evaluate(
-                "() => { try { Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: () => Promise.reject(new Error('blocked')) } }); } catch (e) {}"
-                " window.__execCopy = false; document.execCommand = () => { window.__execCopy = true; return true; }; }"
-            )
-            page.click("#copy-btn")
-            page.wait_for_function("window.__execCopy === true", timeout=5000)
-            check("copy falls back to execCommand", page.evaluate("window.__execCopy") is True)
-            page.wait_for_function(
-                "() => { var t = document.getElementById('toast'); "
-                "return t && !t.classList.contains('hidden') && /copied/i.test(t.textContent || ''); }",
-                timeout=5000,
-            )
-            check("copy fallback reports success", "copied" in (page.text_content("#toast") or "").lower())
-
             # --- owner login: sees only own widget, 403 on the other ---
             owner_ctx = browser.new_context(viewport={"width": 1280, "height": 900}, base_url=BASE)
             owner_page = owner_ctx.new_page()

@@ -123,8 +123,8 @@ def main():
             page.fill("#email", "public@example.com")
             page.fill("#password", "password123")
             page.click("#submit")
-            page.wait_for_url("**/dashboard", timeout=10000)
-            check("signup redirects to dashboard", "/dashboard" in page.url)
+            page.wait_for_url("**/dashboard/overview", timeout=10000)
+            check("signup redirects to the new overview", "/dashboard/overview" in page.url)
             page.goto("/login", wait_until="networkidle")
             page.fill("#email", "public@example.com")
             page.fill("#password", "wrongpassword")
@@ -133,8 +133,8 @@ def main():
             check("bad login shows inline error", "Invalid email or password" in page.inner_text("#error"))
             page.fill("#password", "password123")
             page.click("#submit")
-            page.wait_for_url("**/dashboard", timeout=10000)
-            check("login redirects to dashboard", "/dashboard" in page.url)
+            page.wait_for_url("**/dashboard/overview", timeout=10000)
+            check("login redirects to the new overview", "/dashboard/overview" in page.url)
             ctx.close()
 
             # Reduced motion: content must not stay hidden.

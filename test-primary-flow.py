@@ -77,20 +77,20 @@ def main():
             page.wait_for_url("**/signup", timeout=8000)
             check("signup reached from pricing", "/signup" in page.url)
 
-            # 4. Signup -> dashboard.
+            # 4. Signup -> new overview.
             page.fill("#email", "flow@example.com")
             page.fill("#password", "password123")
             page.click("#submit")
-            page.wait_for_url("**/dashboard", timeout=10000)
-            check("signup lands on dashboard", "/dashboard" in page.url)
+            page.wait_for_url("**/dashboard/overview", timeout=10000)
+            check("signup lands on the new overview", "/dashboard/overview" in page.url)
 
-            # 5. Blocked until subscribed, then demo-subscribe.
-            page.wait_for_selector("#account-panel:not(.hidden)", timeout=10000)
-            page.wait_for_selector("#ac-subscribe", timeout=10000)
-            check("dashboard blocked before subscription", "blocked" in page.inner_text("#account-title").lower())
-            page.click("#ac-subscribe")
-            page.wait_for_selector("#ac-cancel", timeout=10000)
-            check("demo subscribe activates access", "active" in page.inner_text("#account-title").lower())
+            # 5. Blocked until subscribed, then demo-subscribe (settings section).
+            page.goto("/dashboard/studio?section=settings", wait_until="networkidle")
+            page.wait_for_selector("#sub-renew", timeout=10000)
+            check("dashboard blocked before subscription", "blocked" in page.inner_text("#sub-state").lower())
+            page.click("#sub-renew")
+            page.wait_for_selector("#sub-cancel", timeout=10000)
+            check("demo subscribe activates access", "active" in page.inner_text("#sub-state").lower())
 
             # 6. Create a widget in settings.
             page.goto("/dashboard/settings", wait_until="networkidle")

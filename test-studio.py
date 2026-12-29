@@ -1,4 +1,4 @@
-"""Focused checks for the Widget Studio (/dashboard/studio).
+﻿"""Focused checks for the Widget Studio (/dashboard/studio).
 
 Covers: subscription gating, section switching, shared draft state,
 iframe preview reload on draft change, save + reset, responsive overflow, axe.
@@ -78,7 +78,7 @@ def main():
             page.fill("#email", "studio@example.com")
             page.fill("#password", "password123")
             page.click("#submit")
-            page.wait_for_url("**/dashboard", timeout=10000)
+            page.wait_for_function("() => window.location.pathname === '/dashboard/overview'", timeout=10000)
 
             # No subscription yet: blocked state.
             page.goto("/dashboard/studio", wait_until="networkidle")
@@ -108,7 +108,7 @@ def main():
             check("created widget auto-selected", True)
             check("setup panel hidden after creation", page.is_hidden("#studio-no-widget"))
             snippet = page.text_content("#studio-snippet")
-            check("snippet updated after creation", 'data-widget-id="w_' in snippet and "ROTATE_TO_GET_KEY" not in snippet, snippet[:120])
+            check("snippet updated after creation", '/widget/w_' in snippet and '/embed' in snippet, snippet[:120])
 
             page.wait_for_selector("#studio-frame[src*='/dashboard/studio/preview']", timeout=10000)
             check("preview iframe loads the widget host", "/dashboard/studio/preview" in page.get_attribute("#studio-frame", "src"))
@@ -199,11 +199,13 @@ def main():
             page.click("#studio-save")
             page.wait_for_function("() => document.getElementById('studio-status').getAttribute('data-state') === 'saved'", timeout=8000)
             check("saved-config chrome after save", page.get_attribute("#preview-mode", "data-mode") == "saved")
+            page.wait_for_function("() => (document.getElementById('studio-changed')||{}).textContent === ''", timeout=5000)
+            check("unsaved indicator clears after save", (page.text_content("#studio-changed") or "") == "", page.text_content("#studio-changed"))
             page.reload(wait_until="networkidle")
             page.wait_for_selector("#studio-frame[src*='/dashboard/studio/preview']", timeout=10000)
             check("widget persists after reload", "Created in studio" in page.inner_text("#studio-widget"))
             check("saved draft persists after reload", page.input_value("#greeting") == "Preview reload check")
-            check("snippet after reload uses the placeholder key", "ROTATE_TO_GET_KEY" in page.text_content("#studio-snippet"))
+            check("snippet after reload uses the widget-specific embed URL", "/widget/" in (page.text_content("#studio-snippet") or "") and "/embed" in (page.text_content("#studio-snippet") or ""))
 
             # Reset restores the saved value.
             page.fill("#greeting", "Unsaved change")
@@ -283,9 +285,9 @@ def main():
             page.mouse.down()
             page.mouse.move(cx - 160, cy - 120, steps=12)
             page.mouse.up()
-            page.wait_for_function("() => { const s = (document.getElementById('studio-snippet') || {}).textContent || ''; return s.indexOf('data-position=\"custom\"') !== -1 && s.indexOf('data-offset-x') !== -1; }", timeout=8000)
+            page.wait_for_function("() => { const s = document.getElementById('studio-frame').getAttribute('src') || ''; return s.indexOf('position=custom') !== -1 && s.indexOf('ox=') !== -1; }", timeout=8000)
             check("dragging preview launcher sets custom draft position", True)
-            drag_snippet = page.text_content("#studio-snippet") or ""
+            drag_snippet = page.input_value("#offset-x") or ""
             # Esc during a second drag restores the pre-drag position and
             # leaves the saved draft offsets untouched, overlay removed.
             page.wait_for_function("() => document.getElementById('preview-state').getAttribute('data-state') === 'ready'", timeout=10000)
@@ -300,7 +302,7 @@ def main():
             page.mouse.up()
             page.wait_for_timeout(400)
             check("drag cancel removes overlay", fr.evaluate("() => !document.querySelector('[data-pw-drag-overlay]')"))
-            check("drag cancel leaves draft unchanged", (page.text_content("#studio-snippet") or "") == drag_snippet)
+            check("drag cancel leaves draft unchanged", (page.input_value("#offset-x") or "") == drag_snippet)
 
             # Template apply updates the shared draft + snippet, and shows state.
             page.click("a[href='/dashboard/studio?section=templates']")
@@ -317,9 +319,10 @@ def main():
             page.wait_for_selector("#asset-preview-bar:not(.hidden)", timeout=8000)
             layout_before = page.input_value("#layout-select")
             page.click("#asset-preview-apply")
-            page.wait_for_function("() => (document.getElementById('studio-snippet')||{}).textContent.indexOf('data-color-accent') !== -1", timeout=8000)
+            page.wait_for_function("() => (document.getElementById('studio-snippet')||{}).textContent.indexOf('/embed') !== -1", timeout=8000)
             tpl_snippet = (page.text_content("#studio-snippet") or "").lower()
-            check("template apply updates snippet", "#2f6f8f" in tpl_snippet, tpl_snippet[:90])
+            check("template apply keeps widget-specific embed snippet", "/embed" in tpl_snippet and "/widget/" in tpl_snippet, tpl_snippet[:120])
+            check("colour template card has no description text", first.locator("p").count() == 0)
             page.wait_for_function(f"() => (document.querySelector(\".studio-asset[data-id='{tid}']\")||{{}}).innerText?.includes('Applied')", timeout=8000)
             check("template apply shows applied state", "Applied" in page.locator(f".studio-asset[data-id='{tid}']").inner_text())
             check("colour template does not change layout", page.input_value("#layout-select") == layout_before,
@@ -404,8 +407,8 @@ def main():
             page.click("#copy-js-snippet")
             page.wait_for_timeout(200)
             copied = page.evaluate("() => window.__copied")
-            check("HTML copy button copies snippet", len(copied) >= 1 and "data-widget-id" in copied[0], str(copied)[:90])
-            check("JS copy button copies console snippet", len(copied) >= 2 and "createElement('script')" in copied[1], str(copied)[1][:90] if len(copied) > 1 else "")
+            check("HTML copy button copies snippet", len(copied) >= 1 and "/widget/" in copied[0] and "/embed" in copied[0], str(copied)[:90])
+            check("JS copy button copies console snippet", len(copied) >= 2 and "createElement('script')" in copied[1] and "/embed" in copied[1], str(copied)[1][:90] if len(copied) > 1 else "")
             check("copy feedback announced", "copied" in page.inner_text("#copy-status").lower(), page.inner_text("#copy-status"))
 
             # Desktop preview is proportionally scaled (preview visible here).
@@ -425,11 +428,11 @@ def main():
             page.check("#shape-custom")
             check("custom radius controls shown", page.is_visible(".shape-preset[data-radius='12']"))
             page.select_option("#layout-select", "poster")
-            page.wait_for_function("() => (document.getElementById('studio-snippet')||{}).textContent.indexOf('data-layout=\"poster\"') !== -1", timeout=5000)
-            check("layout updates snippet", True)
+            page.wait_for_function("() => (document.getElementById('studio-frame').getAttribute('src')||'').indexOf('layout=poster') !== -1", timeout=5000)
+            check("layout updates preview", True)
             page.click(".shape-preset[data-radius='12']")
-            page.wait_for_function("() => (document.getElementById('studio-snippet')||{}).textContent.indexOf('data-radius=\"12\"') !== -1", timeout=5000)
-            check("shape preset updates snippet", True)
+            page.wait_for_function("() => (document.getElementById('studio-frame').getAttribute('src')||'').indexOf('radius=12') !== -1", timeout=5000)
+            check("shape preset updates preview", True)
 
             lock_src = page.get_attribute("#studio-frame", "src")
             page.select_option("#theme-lock", "dark")
@@ -439,10 +442,32 @@ def main():
             lock_display = lock_frame.evaluate("() => { const h=document.getElementById('ai-chat-widget-root'); const t=h && h.shadowRoot.querySelector('.pw-theme'); return t ? getComputedStyle(t).display : 'missing'; }")
             check("theme lock hides the widget toggle", lock_display == "none", lock_display)
 
+            # Per-theme palette groups render in light, dark and contrast previews.
+            page.select_option("#theme-lock", "none")
+            page.click("#ap-tab-colours")
+            page.fill("#hex-light-accent", "#112233")
+            page.click("#pal-btn-dark")
+            page.fill("#hex-dark-accent", "#223344")
+            page.click("#ap-tab-theme")
+            def preview_accent_for(theme_value, expected_src):
+                page.check(f"input[name='studio-theme'][value='{theme_value}']")
+                page.wait_for_function(
+                    "(needle) => (document.getElementById('studio-frame').getAttribute('src')||'').indexOf(needle) !== -1",
+                    arg=expected_src, timeout=5000)
+                page.wait_for_function("() => document.getElementById('preview-state').getAttribute('data-state') === 'ready'", timeout=10000)
+                fr = [f for f in page.frames if "/dashboard/studio/preview" in f.url][0]
+                return fr.evaluate("() => { const h=document.getElementById('ai-chat-widget-root'); return h ? (h.style.getPropertyValue('--pw-accent') || '').trim() : ''; }")
+            light_accent = preview_accent_for("light", "accent=%23112233")
+            check("light theme renders light palette", light_accent.lower() == "#112233", light_accent)
+            dark_accent = preview_accent_for("dark", "accent=%23223344")
+            check("dark theme renders dark palette", dark_accent.lower() == "#223344", dark_accent)
+            contrast_accent = preview_accent_for("contrast", "accent=%23223344")
+            check("contrast theme falls back to dark palette", contrast_accent.lower() == "#223344", contrast_accent)
+
             page.click("a[href='/dashboard/studio?section=position']")
             page.click("[data-nudge='right']")
-            page.wait_for_function("() => { const s=(document.getElementById('studio-snippet')||{}).textContent||''; return s.indexOf('data-position=\"custom\"') !== -1 && s.indexOf('data-offset-x') !== -1; }", timeout=5000)
-            check("nudge sets custom position in snippet", True)
+            page.wait_for_function("() => { const s=document.getElementById('studio-frame').getAttribute('src')||''; return s.indexOf('position=custom') !== -1 && s.indexOf('ox=') !== -1; }", timeout=5000)
+            check("nudge sets custom position in preview", True)
 
             page.click("a[href='/dashboard/studio?section=content']")
             page.fill("#brand", "Undo me")
@@ -526,3 +551,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+

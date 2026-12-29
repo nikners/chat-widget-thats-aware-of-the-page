@@ -1124,19 +1124,30 @@
   };
   var HEX_COLOUR = /^#[0-9a-fA-F]{6}$/;
   var BASE_COLORS = {};
-  var THEME_COLORS = { light: {}, dark: {} };
+  var THEME_COLORS = { light: {}, dark: {}, contrast: {} };
   Object.keys(COLOR_VARS).forEach(function (name) {
     var value = scriptOption('color-' + name, '');
     if (HEX_COLOUR.test(value)) BASE_COLORS[name] = value;
-    ['light', 'dark'].forEach(function (group) {
+    ['light', 'dark', 'contrast'].forEach(function (group) {
       var themed = scriptOption('color-' + group + '-' + name, '');
       if (HEX_COLOUR.test(themed)) THEME_COLORS[group][name] = themed;
     });
   });
+  function resolveThemeColor(theme, name) {
+    // Light uses the light group; contrast uses its own group then the dark
+    // group; dark uses the dark group. Every theme falls back to the legacy
+    // flat data-color-* value so existing single-palette embeds keep working.
+    if (theme === 'light') {
+      return THEME_COLORS.light[name] || BASE_COLORS[name];
+    }
+    if (theme === 'contrast') {
+      return THEME_COLORS.contrast[name] || THEME_COLORS.dark[name] || BASE_COLORS[name];
+    }
+    return THEME_COLORS.dark[name] || BASE_COLORS[name];
+  }
   function applyThemeColors(theme) {
-    var palette = theme === 'light' ? THEME_COLORS.light : THEME_COLORS.dark;
     Object.keys(COLOR_VARS).forEach(function (name) {
-      var value = palette[name] || BASE_COLORS[name];
+      var value = resolveThemeColor(theme, name);
       if (value) host.style.setProperty(COLOR_VARS[name], value);
       else host.style.removeProperty(COLOR_VARS[name]);
     });
@@ -2573,9 +2584,13 @@
   // A theme change (including a host or test setting data-theme directly) also
   // pulls in the full stylesheet, so colours are correct without an open.
   if (typeof MutationObserver === 'function') {
-    // A theme change also pulls in the full stylesheet: a host or test may set
-    // data-theme directly, and the panel must be coloured without an open.
-    var themeObserver = new MutationObserver(function () { ensureStyles(); });
+    // A theme change also pulls in the full stylesheet AND re-applies the
+    // configured per-theme colour group: a host or test may set data-theme
+    // directly, and the panel must be coloured without an open.
+    var themeObserver = new MutationObserver(function () {
+      ensureStyles();
+      applyThemeColors(host.getAttribute('data-theme'));
+    });
     themeObserver.observe(host, {
       attributes: true,
       attributeFilter: ['data-theme'],

@@ -87,13 +87,16 @@ async function main() {
   check('unknown theme lock falls back', ds.sanitize({ themeLock: 'x' }).value.themeLock === 'none');
   check('custom offsets stored', ds.sanitize({ position: 'custom', offsetX: '40', offsetY: '80' }).value.offsetX === 40);
   check('negative offset rejected', !!ds.sanitize({ offsetX: '-1' }).error);
-  const designSnip = ds.buildSnippet(
+  const designAttrs = ds.buildEmbedAttributes(
     ds.sanitize({ layout: 'poster', shapeCustom: true, radius: '12', themeLock: 'dark', position: 'custom', offsetX: 40, offsetY: 80 }).value,
-    'http://127.0.0.1:3100', 'w_' + 'a'.repeat(24), 'KEY');
-  check('snippet includes layout', designSnip.includes('data-layout="poster"'), designSnip);
-  check('snippet includes radius', designSnip.includes('data-radius="12"'));
-  check('snippet includes theme lock', designSnip.includes('data-theme-lock="dark"'));
-  check('snippet includes custom offsets', designSnip.includes('data-offset-x="40"') && designSnip.includes('data-offset-y="80"'));
+    'w_' + 'a'.repeat(24), 'KEY');
+  const designAttrMap = Object.fromEntries(designAttrs);
+  check('attributes include layout', designAttrMap['data-layout'] === 'poster', JSON.stringify(designAttrMap));
+  check('attributes include radius', designAttrMap['data-radius'] === '12');
+  check('attributes include theme lock', designAttrMap['data-theme-lock'] === 'dark');
+  check('attributes include custom offsets', String(designAttrMap['data-offset-x']) === '40' && String(designAttrMap['data-offset-y']) === '80');
+  const designSnip = ds.buildSnippet({}, 'http://127.0.0.1:3100', 'w_' + 'a'.repeat(24), 'KEY');
+  check('snippet is widget-specific embed URL', designSnip.includes('http://127.0.0.1:3100/widget/w_' + 'a'.repeat(24) + '/embed'), designSnip);
   check('template catalog has design metadata', t.CATALOG.every((x) => x.colors && x.design && x.design.layout));
 
   console.log('\nunit: per-theme colour groups');
@@ -103,9 +106,9 @@ async function main() {
   const themed = ds.sanitize({ light: { accent: '#111111' }, dark: { accent: '#222222', background: '#000000' } }).value;
   check('per-theme colours persist', themed.light.accent === '#111111' && themed.dark.accent === '#222222');
   check('bad per-theme colour rejected', !!ds.sanitize({ dark: { accent: 'red' } }).error);
-  const themeSnip = ds.buildSnippet(themed, 'http://x', 'w_' + 'a'.repeat(24), 'K');
-  check('snippet includes the light palette', themeSnip.includes('data-color-light-accent="#111111"'), themeSnip);
-  check('snippet includes the dark palette', themeSnip.includes('data-color-dark-accent="#222222"'));
+  const themeAttrs = Object.fromEntries(ds.buildEmbedAttributes(themed, 'w_' + 'a'.repeat(24), 'K'));
+  check('embed attributes include the light palette', themeAttrs['data-color-light-accent'] === '#111111', JSON.stringify(themeAttrs));
+  check('embed attributes include the dark palette', themeAttrs['data-color-dark-accent'] === '#222222');
 
   console.log('\nunit: page styles');
   const pageStyles = require('./lib/page-styles');
@@ -220,8 +223,13 @@ async function main() {
       { brand: 'Aura', theme: 'dark', position: 'bottom-left', colors: { accent: '#123456' } }, { cookie, csrf });
     check('widget settings save', settingsSave.status === 200 && settingsSave.body.settings.brand === 'Aura');
     const snip = settingsSave.body.snippet || '';
-    check('snippet reflects customization',
-      snip.includes('data-brand="Aura"') && snip.includes('data-position="bottom-left"') && snip.includes('data-color-accent="#123456"'), snip);
+    check('snippet points at the widget-specific embed URL',
+      snip.includes('/widget/' + created.body.widget.id + '/embed'), snip);
+    const embedRes = await request(PORT, 'GET', '/widget/' + created.body.widget.id + '/embed');
+    check('embed route serves a loader for the widget', embedRes.status === 200 && String(embedRes.body).includes(created.body.widget.id));
+    const embedJs = String(embedRes.body);
+    check('embed loader carries the saved config',
+      embedJs.includes('#123456') && embedJs.includes('Aura') && embedJs.includes('bottom-left'), embedJs.slice(0, 300));
     const settingsAgain = await request(PORT, 'GET', '/dashboard/api/widgets/' + created.body.widget.id + '/settings', null, { cookie });
     check('widget settings persist', settingsAgain.body.settings.position === 'bottom-left');
     const badColor = await request(PORT, 'POST', '/dashboard/api/widgets/' + created.body.widget.id + '/settings', { colors: { accent: 'red' } }, { cookie, csrf });
@@ -279,7 +287,9 @@ async function main() {
     check('overview gated when signed out', overviewAnon.status === 401);
 
     // --- sidebar + subpages + removed token form ---
-    const dashPage = await request(PORT, 'GET', '/dashboard', null, { cookie });
+    const dashAlias = await request(PORT, 'GET', '/dashboard', null, { cookie });
+    check('/dashboard redirects to the new overview', dashAlias.status === 302 && dashAlias.location === '/dashboard/overview', dashAlias.status + ' ' + dashAlias.location);
+    const dashPage = await request(PORT, 'GET', '/dashboard/analytics', null, { cookie });
     const dashHtml = String(dashPage.body);
     check('dashboard has sidebar', dashHtml.includes('dash-side') && dashHtml.includes('/dashboard/studio'));
     check('sidebar has only the four main links',

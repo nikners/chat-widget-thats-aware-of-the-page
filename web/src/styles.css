@@ -18,7 +18,10 @@
   --ui-accent: #456F50;
   --ui-accent-hover: #3B6044;
   --ui-accent-pale: #86B991;
+  --ui-accent-text: #456F50;
   --ui-accent-ink: #FFFFFF;
+  --btn-primary-bg: #456F50;
+  --btn-primary-fg: #FFFFFF;
   --ui-accent-soft: #DCE8DA;
   --ui-warm: #B9D7B9;
   --ui-good: #456F50;
@@ -89,7 +92,7 @@ img { max-width: 100%; height: auto; }
   transition: color .2s ease, background-color .2s ease;
 }
 .ui-nav-links a:hover, .ui-nav-links .ui-navlink:hover { color: var(--ui-text); background: var(--ui-elevated); }
-.ui-nav-links [aria-current="page"] { color: var(--ui-accent-pale); background: var(--ui-accent-soft); }
+.ui-nav-links [aria-current="page"] { color: var(--ui-accent-text); background: var(--ui-accent-soft); }
 .ui-nav-actions { display: flex; align-items: center; gap: .5rem; }
 .ui-nav-actions .ui-btn { min-height: 38px; padding: 0 1rem; font-size: .88rem; }
 @media (max-width: 760px) {
@@ -130,16 +133,34 @@ img { max-width: 100%; height: auto; }
   transition: background-color .22s ease, border-color .22s ease, color .22s ease, transform .22s ease;
 }
 .ui-btn:hover { background: var(--ui-elevated); border-color: var(--ui-accent); color: var(--ui-text); }
-.ui-btn--primary { background: var(--ui-accent); border-color: var(--ui-accent); color: var(--ui-accent-ink); font-weight: 700; }
-.ui-btn--primary:hover { background: var(--ui-accent-hover); border-color: var(--ui-accent-hover); color: var(--ui-accent-ink); }
+.ui-btn--primary, a.ui-btn--primary, :root .ui-btn--primary { background: var(--btn-primary-bg); border-color: var(--btn-primary-bg); color: var(--btn-primary-fg); font-weight: 700; }
+.ui-btn--primary:hover, a.ui-btn--primary:hover, :root .ui-btn--primary:hover { background: var(--ui-accent-hover); border-color: var(--ui-accent-hover); color: var(--btn-primary-fg); }
 .ui-btn--pill { border-radius: 999px; padding: 0 1.5rem; }
 .ui-btn--lg { min-height: 50px; font-size: 1rem; }
 .ui-btn--danger { color: var(--ui-bad); border-color: color-mix(in srgb, var(--ui-bad) 45%, var(--ui-border)); }
 .ui-btn--danger:hover { background: var(--ui-bad-soft); }
 .ui-btn--ghost { border-color: transparent; background: transparent; }
 .ui-btn--ghost:hover { background: var(--ui-surface-2); }
-.ui-btn--sm { min-height: 34px; padding: 0 .7rem; font-size: .85rem; }
+.ui-btn--sm { min-height: 44px; padding: 0 .7rem; font-size: .85rem; }
 .ui-btn:disabled, .ui-btn[aria-disabled="true"] { opacity: .5; cursor: not-allowed; }
+
+/* --- shared user menu (theme + sign out) --- */
+.ui-user-menu { position:relative; display:inline-flex; flex:0 0 auto; }
+.ui-user-menu > summary { list-style:none; cursor:pointer; display:inline-flex; align-items:center; gap:.5rem;
+  min-height:44px; padding:0 .85rem; border-radius:999px; border:1px solid var(--ui-border-strong);
+  background:var(--ui-surface); color:var(--ui-text); font-size:13px; font-weight:650; }
+.ui-user-menu > summary::-webkit-details-marker { display:none; }
+.ui-user-menu .ui-avatar { width:26px; height:26px; border-radius:50%; background:var(--ui-accent-soft);
+  color:var(--ui-accent-text); display:grid; place-items:center; border:1px solid var(--ui-border); flex:0 0 auto; }
+.ui-user-menu .ui-menu-pop { position:absolute; right:0; top:calc(100% + 6px); z-index:60; min-width:190px;
+  display:none; flex-direction:column; gap:.25rem; background:var(--ui-elevated); border:1px solid var(--ui-border-strong);
+  border-radius:10px; padding:.4rem; box-shadow:0 12px 32px rgba(25,61,41,.16); }
+.ui-user-menu[open] .ui-menu-pop { display:flex; }
+.ui-user-menu .ui-menu-pop button { width:100%; min-height:44px; padding:0 .8rem; text-align:left;
+  border:1px solid transparent; border-radius:8px; background:transparent; color:var(--ui-text);
+  font:inherit; font-size:13px; font-weight:600; cursor:pointer; }
+.ui-user-menu .ui-menu-pop button:hover { background:var(--ui-surface-2); border-color:var(--ui-border); }
+@media (max-width:760px) { .ui-user-menu > summary .ui-user-name { display:none; } }
 
 /* --- badges --- */
 .ui-badge { display: inline-flex; align-items: center; gap: .35rem; padding: .2rem .55rem;

@@ -337,16 +337,42 @@ check('authed shell hides the login view', () => {
   assert.equal(/id="view-login"[^>]*class="[^"]*hidden/.test(html), true);
   assert.equal(html.includes('data-authed="1"'), true);
 });
-check('buildSnippet includes api base, widget id and key', () => {
+check('buildSnippet uses the widget-specific embed URL', () => {
   const s = dashboard.buildSnippet('http://x:1234', 'w_abc123', 'SECRETKEY');
-  assert.equal(s.includes('http://x:1234/widget.js'), true);
-  assert.equal(s.includes('data-widget-id="w_abc123"'), true);
-  assert.equal(s.includes('data-embed-key="SECRETKEY"'), true);
+  assert.equal(s.includes('http://x:1234/widget/w_abc123/embed'), true);
+  assert.equal(s.includes('</script>'), true);
+  assert.equal(s.includes('data-embed-key'), false);
 });
-check('buildSnippet escapes HTML in id/key', () => {
+check('buildSnippet escapes HTML in id', () => {
   const s = dashboard.buildSnippet('http://x', 'w_</script>', 'K"><script>alert(1)</script>');
-  assert.equal(s.includes('data-widget-id="w_&lt;/script&gt;"'), true);
-  assert.equal(s.includes('data-embed-key="K&quot;&gt;&lt;script&gt;'), true);
+  assert.equal(s.includes('widget/w_%3C%2Fscript%3E/embed'), true);
+  assert.equal(s.includes('&lt;/script'), false);
+});
+check('embed JS snippet uses document.head', () => {
+  const snippet = require('./lib/snippet');
+  const js = snippet.buildEmbedJs('http://x:1234', 'w_abc123');
+  assert.equal(js.includes("var s = document.createElement('script')"), true);
+  assert.equal(js.includes("s.src = 'http://x:1234/widget/w_abc123/embed'"), true);
+  assert.equal(js.includes('document.head.appendChild(s)'), true);
+});
+check('dashboard markup includes animated KPI visuals', () => {
+  const html = dashboard.renderDashboardHtml({ authed: true });
+  assert.equal(html.includes('kpi-donut'), true);
+  assert.equal(html.includes('kpi-bars'), true);
+  assert.equal(html.includes('prefers-reduced-motion'), true);
+});
+check('sidebar icons are decorative, animated and motion-safe', () => {
+  const dashNav = require('./lib/dash-nav');
+  const sidebar = dashNav.renderSidebar('overview');
+  assert.equal(sidebar.includes('aria-hidden="true"'), true);
+  assert.equal(dashNav.CSS.includes('@keyframes dash-ico-pop'), true);
+  assert.equal(dashNav.CSS.includes('prefers-reduced-motion'), true);
+});
+check('widget source applies palette groups for all themes', () => {
+  const src = require('node:fs').readFileSync(require('node:path').join(__dirname, 'public', 'widget.js'), 'utf8');
+  assert.equal(/THEME_COLORS = \{ light: \{\}, dark: \{\}, contrast: \{\} \}/.test(src), true);
+  assert.equal(src.includes("resolveThemeColor(theme, name)"), true);
+  assert.equal(src.includes("THEME_COLORS.contrast[name] || THEME_COLORS.dark[name]"), true);
 });
 check('defaultRange is a 7-day window ending now', () => {
   const now = new Date('2026-06-01T00:00:00.000Z');
