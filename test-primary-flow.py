@@ -83,6 +83,12 @@ def main():
             page.click("#submit")
             page.wait_for_url("**/dashboard/overview", timeout=10000)
             check("signup lands on the new overview", "/dashboard/overview" in page.url)
+            cta = page.locator('a.ui-btn--primary[href="/dashboard/studio"]').first
+            cta_color = cta.evaluate("el => getComputedStyle(el).color")
+            cta_bg = cta.evaluate("el => getComputedStyle(el).backgroundColor")
+            check("primary anchor button is visible at rest",
+                  cta_color in ("rgb(255, 255, 255)", "rgb(255, 255, 255)") and cta_bg not in ("rgba(0, 0, 0, 0)", "rgb(255, 255, 255)"),
+                  f"{cta_color} on {cta_bg}")
 
             # 5. Blocked until subscribed, then demo-subscribe (settings section).
             page.goto("/dashboard/studio?section=settings", wait_until="networkidle")

@@ -1771,7 +1771,7 @@ function renderOverviewHtml({ user, ent, widgets }) {
   const steps = [
     [hasWidget, 'Widget created', 'in <a href="/dashboard/studio?section=settings">Settings</a>'],
     [entitled, 'Plan active', 'your subscription is active'],
-    [false, 'Embed installed', 'copy the snippet from <a href="/dashboard/studio?section=installation">Installation</a>'],
+    [false, 'Embed installed', 'copy the snippet from the <a href="/dashboard/studio">Widget Studio</a> toolbar'],
     [false, 'First conversation', 'activity appears in <a href="/dashboard/analytics">Analytics</a>'],
   ];
   const allDone = steps.every((s) => s[0]);
@@ -1806,7 +1806,7 @@ ${entitled ? '' : '<div class="ui-alert ui-alert--warn" role="status"><strong>Su
     <p class="muted" style="margin:0;font-size:13px">${hasWidget ? 'Embeds owned by this account.' : 'Create your first widget.'}</p></section>
   <section class="ui-card"><p class="ui-kicker">Embed</p>
     <h3 style="margin:.35rem 0 .2rem">${hasWidget ? 'Ready' : 'Not set up'}</h3>
-    <p class="muted" style="margin:0;font-size:13px">${hasWidget ? 'Copy the snippet from <a href="/dashboard/studio?section=installation">Installation</a>.' : 'Create a widget to get a snippet.'}</p></section>
+    <p class="muted" style="margin:0;font-size:13px">${hasWidget ? 'Copy the snippet from the <a href="/dashboard/studio">Widget Studio</a> toolbar.' : 'Create a widget to get a snippet.'}</p></section>
 </div>
 
 ${gettingStarted}

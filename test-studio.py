@@ -6,6 +6,7 @@ Spawns its own isolated backend; no real API key.
 
 Run: python test-studio.py
 """
+import json
 import os
 import subprocess
 import sys
@@ -109,6 +110,20 @@ def main():
             check("setup panel hidden after creation", page.is_hidden("#studio-no-widget"))
             snippet = page.text_content("#studio-snippet")
             check("snippet updated after creation", '/widget/w_' in snippet and '/embed' in snippet, snippet[:120])
+            wid1 = page.input_value("#studio-widget")
+            mk = page.evaluate("""async () => {
+              const me = await fetch('/api/me').then(function (r) { return r.json(); });
+              const r = await fetch('/api/widgets', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': me.csrf }, body: JSON.stringify({ name: 'Studio second widget', allowedOrigins: [] }) });
+              return r.json();
+            }""")
+            wid2 = mk["widget"]["id"]
+            page.reload(wait_until="networkidle")
+            page.wait_for_function("() => document.querySelectorAll('#studio-widget option').length >= 2", timeout=8000)
+            page.select_option("#studio-widget", wid2)
+            page.wait_for_function("(id) => (document.getElementById('studio-snippet').textContent||'').indexOf(id) !== -1", arg=wid2, timeout=8000)
+            check("snippet follows selected widget", wid2 in (page.text_content("#studio-snippet") or ""))
+            page.select_option("#studio-widget", wid1)
+            page.wait_for_function("(id) => (document.getElementById('studio-snippet').textContent||'').indexOf(id) !== -1", arg=wid1, timeout=8000)
 
             page.wait_for_selector("#studio-frame[src*='/dashboard/studio/preview']", timeout=10000)
             check("preview iframe loads the widget host", "/dashboard/studio/preview" in page.get_attribute("#studio-frame", "src"))
@@ -122,7 +137,7 @@ def main():
                   page.evaluate("() => { const r = document.querySelector('input[name=studio-theme]:checked'); return r && r.value; }") == "system")
 
             # Section switching.
-            sections = ["appearance", "position", "templates", "layouts", "installation", "content"]
+            sections = ["appearance", "position", "templates", "layouts", "content"]
             switched = True
             for name in sections:
                 page.click(f"a[href='/dashboard/studio?section={name}']")
@@ -163,14 +178,10 @@ def main():
             page.goto("/dashboard/studio", wait_until="networkidle")
             page.wait_for_selector("#studio-frame[src*='/dashboard/studio/preview']", timeout=10000)
 
-            # Installation is a collapsed panel with the snippet + copy action.
-            page.click("a[href='/dashboard/studio?section=installation']")
-            check("installation panel starts collapsed",
-                  page.locator("#pane-installation details").get_attribute("open") is None)
-            page.locator("#pane-installation details summary").click()
-            check("installation snippet expands", page.is_visible("#studio-snippet"))
-            check("installation copy button present", page.is_visible("#copy-snippet"))
-            page.click("a[href='/dashboard/studio?section=content']")
+            # Installation tab is gone; embed copy actions live in the toolbar.
+            check("installation nav removed", page.locator("a[href='/dashboard/studio?section=installation']").count() == 0)
+            check("installation pane removed", page.locator("#pane-installation").count() == 0)
+            check("copy buttons beside the widget dropdown", page.is_visible("#studio-widget") and page.is_visible("#copy-snippet") and page.is_visible("#copy-js-snippet"))
 
             # Shared draft persists across section switches.
             page.fill("#greeting", "Draft greeting 42")
@@ -400,8 +411,7 @@ def main():
             page.set_viewport_size({"width": 1440, "height": 950})
 
             # Both copy buttons, with a stubbed clipboard.
-            page.click("a[href='/dashboard/studio?section=installation']")
-            page.locator("#pane-installation details summary").click()
+            page.click("a[href='/dashboard/studio?section=content']")
             page.evaluate("() => { window.__copied = []; Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: function (t) { window.__copied.push(t); return Promise.resolve(); } } }); }")
             page.click("#copy-snippet")
             page.click("#copy-js-snippet")
@@ -551,5 +561,11 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+
+
+
+
 
 
