@@ -372,7 +372,7 @@ check('widget source applies palette groups for all themes', () => {
   const src = require('node:fs').readFileSync(require('node:path').join(__dirname, 'public', 'widget.js'), 'utf8');
   assert.equal(/THEME_COLORS = \{ light: \{\}, dark: \{\}, contrast: \{\} \}/.test(src), true);
   assert.equal(src.includes("resolveThemeColor(theme, name)"), true);
-  assert.equal(src.includes("THEME_COLORS.contrast[name] || THEME_COLORS.dark[name]"), true);
+  assert.equal(src.includes('THEME_COLORS.contrast[name] || BASE_COLORS[name]'), true);
 });
 check('defaultRange is a 7-day window ending now', () => {
   const now = new Date('2026-06-01T00:00:00.000Z');

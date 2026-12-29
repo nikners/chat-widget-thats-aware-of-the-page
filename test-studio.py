@@ -338,6 +338,11 @@ def main():
             check("template apply shows applied state", "Applied" in page.locator(f".studio-asset[data-id='{tid}']").inner_text())
             check("colour template does not change layout", page.input_value("#layout-select") == layout_before,
                   page.input_value("#layout-select") + " vs " + layout_before)
+            check("colour template fills light, dark and contrast palettes",
+                  page.input_value("#hex-light-accent").lower() == "#2f6f8f"
+                  and page.input_value("#hex-dark-accent").lower() == "#6fcbe8"
+                  and page.input_value("#hex-contrast-accent").lower() == "#6fe3ff",
+                  page.input_value("#hex-light-accent") + "/" + page.input_value("#hex-dark-accent") + "/" + page.input_value("#hex-contrast-accent"))
             page.click("#studio-menu-btn")
             check("undo layout control shown in menu", page.is_visible("#studio-undo-layout"))
             page.click("#studio-undo-layout")
@@ -458,6 +463,8 @@ def main():
             page.fill("#hex-light-accent", "#112233")
             page.click("#pal-btn-dark")
             page.fill("#hex-dark-accent", "#223344")
+            page.click("#pal-btn-contrast")
+            page.fill("#hex-contrast-accent", "#334455")
             page.click("#ap-tab-theme")
             def preview_accent_for(theme_value, expected_src):
                 page.check(f"input[name='studio-theme'][value='{theme_value}']")
@@ -471,8 +478,8 @@ def main():
             check("light theme renders light palette", light_accent.lower() == "#112233", light_accent)
             dark_accent = preview_accent_for("dark", "accent=%23223344")
             check("dark theme renders dark palette", dark_accent.lower() == "#223344", dark_accent)
-            contrast_accent = preview_accent_for("contrast", "accent=%23223344")
-            check("contrast theme falls back to dark palette", contrast_accent.lower() == "#223344", contrast_accent)
+            contrast_accent = preview_accent_for("contrast", "accent=%23334455")
+            check("contrast theme renders contrast palette", contrast_accent.lower() == "#334455", contrast_accent)
 
             page.click("a[href='/dashboard/studio?section=position']")
             page.click("[data-nudge='right']")
@@ -515,6 +522,101 @@ def main():
             check("reduced motion disables preview transition",
                   all(float(x.strip().rstrip("s")) < 0.001 for x in duration.split(",")), duration)
             page.emulate_media(reduced_motion="no-preference")
+
+            # Light-mode rendering for every colour template (computed widget vars).
+            page.goto("/dashboard/studio?section=appearance", wait_until="networkidle")
+            page.wait_for_function("() => document.getElementById('preview-state').getAttribute('data-state') === 'ready'", timeout=10000)
+            page.check("input[name='studio-theme'][value='light']")
+            catalog = page.evaluate("async () => (await fetch('/dashboard/api/templates').then(r => r.json())).templates")
+            page.click("a[href='/dashboard/studio?section=templates']")
+            page.wait_for_selector("#pane-templates-body .studio-asset", timeout=8000)
+            for tpl in catalog:
+                card = page.locator(f".studio-asset[data-id='{tpl['id']}']")
+                card.scroll_into_view_if_needed()
+                apply_btn = card.locator("[data-apply]")
+                if apply_btn.count():
+                    apply_btn.click()
+                    page.wait_for_function(
+                        "(id) => (document.querySelector(`.studio-asset[data-id='${id}']`)||{}).className.indexOf('is-applied') !== -1",
+                        arg=tpl["id"], timeout=8000)
+                page.wait_for_function("() => document.getElementById('preview-state').getAttribute('data-state') === 'ready'", timeout=10000)
+                fr = [f for f in page.frames if "/dashboard/studio/preview" in f.url][0]
+                actual = fr.evaluate("() => { const h=document.getElementById('ai-chat-widget-root'); if(!h) return null; const cs=getComputedStyle(h); return {background:cs.getPropertyValue('--pw-bg').trim().toLowerCase(), accent:cs.getPropertyValue('--pw-accent').trim().toLowerCase(), text:cs.getPropertyValue('--pw-text').trim().toLowerCase(), button:cs.getPropertyValue('--pw-user-bubble').trim().toLowerCase(), bubble:cs.getPropertyValue('--pw-bot-bubble').trim().toLowerCase()}; }")
+                expected = {k: tpl["palettes"]["light"][k].lower() for k in ("background", "accent", "text", "button", "bubble")}
+                check(f"light palette computed for {tpl['id']}", actual == expected, f"{actual} != {expected}")
+                # Supporting light tokens and actual rendered controls must be readable.
+                light_checks = fr.evaluate("""() => {
+                  function rgb(str) { const m = (str || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/); return m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])] : null; }
+                  function lum(c) { return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; }
+                  function lumNorm(rgbArr) { const v = rgbArr.slice(0,3).map(x => { x = x / 255; return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); }); return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]; }
+                  function ratio(fg, bg) { const a = lumNorm(rgb(fg) || [0,0,0]); const b = lumNorm(rgb(bg) || [255,255,255]); return (Math.max(a,b) + 0.05) / (Math.min(a,b) + 0.05); }
+                  function bgOf(el) { while (el) { const bg = getComputedStyle(el).backgroundColor; const c = rgb(bg); if (c && c[3] > 0.5) return bg; el = el.parentElement; } return getComputedStyle(document.body).backgroundColor; }
+                  const host = document.getElementById('ai-chat-widget-root');
+                  const root = host && host.shadowRoot;
+                  if (!root) return { error: 'no shadow root' };
+                  const sels = ['.pw-context', '.pw-state', '.pw-clear', '.pw-close2', '.pw-theme', '.pw-askbtn', '.pw-note'];
+                  const out = {};
+                  sels.forEach(function (sel) { const el = root.querySelector(sel); if (!el) { out[sel] = null; return; } const cs = getComputedStyle(el); out[sel] = ratio(cs.color, bgOf(el)); });
+                  const hs = getComputedStyle(host);
+                  out.tokens = {
+                    muted: hs.getPropertyValue('--pw-muted').trim(),
+                    surface: hs.getPropertyValue('--pw-surface').trim(),
+                    border: hs.getPropertyValue('--pw-border').trim(),
+                    accentInk: hs.getPropertyValue('--pw-accent-ink').trim(),
+                    focus: hs.getPropertyValue('--pw-focus').trim(),
+                    focusHalo: hs.getPropertyValue('--pw-focus-halo').trim()
+                  };
+                  return out;
+                }""")
+                readable = [v for k, v in light_checks.items() if k != "tokens" and v is not None]
+                check(f"light controls readable for {tpl['id']}",
+                      len(readable) == 7 and all(v >= 4.5 for v in readable) and all(light_checks["tokens"][k] for k in ("muted","surface","border","accentInk","focus","focusHalo")),
+                      str(light_checks))
+            # The real embed route must render the same light tokens and readable controls.
+            wid_now = page.input_value("#studio-widget")
+            csrf = page.evaluate("async () => (await fetch('/api/me').then(r => r.json())).csrf")
+            embed_page = page.context.new_page()
+            for tpl in catalog:
+                page.evaluate("""async ({wid, tpl, csrf}) => {
+                  await fetch('/dashboard/api/widgets/' + encodeURIComponent(wid) + '/settings', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+                    body: JSON.stringify({ theme: 'light', colors: tpl.palettes.light, light: tpl.palettes.light, dark: tpl.palettes.dark, contrast: tpl.palettes.contrast })
+                  });
+                }""", {"wid": wid_now, "tpl": tpl, "csrf": csrf})
+                embed_page.goto(BASE + "/health", wait_until="domcontentloaded")
+                embed_page.set_content(f'<html><body><script src="{BASE}/widget/{wid_now}/embed"></script></body></html>')
+                embed_page.wait_for_function("() => !!document.getElementById('ai-chat-widget-root')", timeout=8000)
+                embed_page.evaluate("() => { const h=document.getElementById('ai-chat-widget-root'); const b=h && h.shadowRoot && h.shadowRoot.querySelector('.pw-launcher'); if (b) b.click(); }")
+                embed_page.wait_for_timeout(500)
+                emb = embed_page.evaluate("""() => {
+                  function rgb(str) { const m = (str || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/); return m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])] : null; }
+                  function lumNorm(c) { const v = c.slice(0,3).map(x => { x = x / 255; return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); }); return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]; }
+                  function ratio(fg, bg) { const a = lumNorm(rgb(fg) || [0,0,0]); const b = lumNorm(rgb(bg) || [255,255,255]); return (Math.max(a,b) + 0.05) / (Math.min(a,b) + 0.05); }
+                  function bgOf(el) { while (el) { const bg = getComputedStyle(el).backgroundColor; const c = rgb(bg); if (c && c[3] > 0.5) return bg; el = el.parentElement; } return getComputedStyle(document.body).backgroundColor; }
+                  const host = document.getElementById('ai-chat-widget-root'); const root = host && host.shadowRoot;
+                  if (!root) return { error: 'no shadow root' };
+                  const sels = ['.pw-context', '.pw-state', '.pw-clear', '.pw-close2', '.pw-theme', '.pw-askbtn', '.pw-note'];
+                  const out = {};
+                  sels.forEach(function (sel) { const el = root.querySelector(sel); if (!el) { out[sel] = null; return; } const cs = getComputedStyle(el); out[sel] = ratio(cs.color, bgOf(el)); });
+                  const hs = getComputedStyle(host);
+                  out.tokens = { muted: hs.getPropertyValue('--pw-muted').trim(), surface: hs.getPropertyValue('--pw-surface').trim(), border: hs.getPropertyValue('--pw-border').trim(), accentInk: hs.getPropertyValue('--pw-accent-ink').trim(), focus: hs.getPropertyValue('--pw-focus').trim(), focusHalo: hs.getPropertyValue('--pw-focus-halo').trim() };
+                  out.accent = hs.getPropertyValue('--pw-accent').trim().toLowerCase();
+                  return out;
+                }""")
+                vals = [v for k, v in emb.items() if k not in ("tokens", "accent", "error") and v is not None]
+                check(f"embed light readable for {tpl['id']}",
+                      len(vals) == 7 and all(v >= 4.5 for v in vals) and emb.get("accent") == tpl["palettes"]["light"]["accent"].lower(),
+                      str(emb))
+            embed_page.close()
+
+            # System theme + OS light resolves to the template light palette.
+            page.emulate_media(color_scheme="light")
+            page.click("a[href='/dashboard/studio?section=appearance']")
+            page.check("input[name='studio-theme'][value='system']")
+            page.wait_for_function("() => document.getElementById('preview-state').getAttribute('data-state') === 'ready'", timeout=10000)
+            fr = [f for f in page.frames if "/dashboard/studio/preview" in f.url][0]
+            system_accent = fr.evaluate("() => { const h=document.getElementById('ai-chat-widget-root'); return h ? getComputedStyle(h).getPropertyValue('--pw-accent').trim().toLowerCase() : ''; }")
+            check("system + OS light renders last template light accent", system_accent == catalog[-1]["palettes"]["light"]["accent"].lower(), system_accent)
 
             # Responsive + accessibility.
             page.set_viewport_size({"width": 390, "height": 844})
@@ -561,6 +663,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
 

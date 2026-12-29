@@ -51,7 +51,10 @@ async function main() {
 
   console.log('\nunit: catalog + store');
   check('catalog has templates', t.CATALOG.length >= 4, String(t.CATALOG.length));
-  check('templates carry previews', t.CATALOG.every((x) => x.preview && x.theme && x.greeting));
+  check('templates carry previews', t.CATALOG.every((x) => x.preview && x.greeting));
+  check('every colour template validates all three palettes', t.validateCatalog().length === 0, t.validateCatalog().join('; '));
+  check('colour templates define full light/dark/contrast palettes', t.CATALOG.every((x) => x.palettes && ['light', 'dark', 'contrast'].every((g) => t.PALETTE_KEYS.every((k) => /^#[0-9a-fA-F]{6}$/.test(x.palettes[g][k])))));
+  check('colour templates no longer carry a misleading theme label', t.CATALOG.every((x) => !x.theme && !x.colors));
   check('unknown template rejected', t.find('nope') === null);
 
   const r1 = await t.claim('user-1', 'support-desk', file, '2026-01-01T00:00:00Z');
@@ -70,7 +73,7 @@ async function main() {
   check('latest claim row wins', t.listClaims(file, 'user-1').get('support-desk').appliedAt !== null);
   const snippet = t.buildSnippet(t.find('support-desk'), 'http://127.0.0.1:3100/', 'w_' + 'b'.repeat(24), 'KEY');
   check('snippet has widget id', snippet.includes('w_' + 'b'.repeat(24)));
-  check('snippet has theme preset', snippet.includes('data-theme="dark"'));
+  check('snippet omits the removed template theme label', !snippet.includes('data-theme='));
   check('snippet has greeting preset', snippet.includes('data-greeting='));
   check('snippet has prompts preset', snippet.includes('data-prompts='));
   check('snippet has embed key', snippet.includes('data-embed-key="KEY"'));
@@ -97,18 +100,26 @@ async function main() {
   check('attributes include custom offsets', String(designAttrMap['data-offset-x']) === '40' && String(designAttrMap['data-offset-y']) === '80');
   const designSnip = ds.buildSnippet({}, 'http://127.0.0.1:3100', 'w_' + 'a'.repeat(24), 'KEY');
   check('snippet is widget-specific embed URL', designSnip.includes('http://127.0.0.1:3100/widget/w_' + 'a'.repeat(24) + '/embed'), designSnip);
-  check('template catalog has design metadata', t.CATALOG.every((x) => x.colors && x.design && x.design.layout));
+  check('template catalog has design metadata', t.CATALOG.every((x) => x.palettes && x.design && x.design.layout));
 
   console.log('\nunit: per-theme colour groups');
   const migratedTheme = ds.sanitize({ colors: { accent: '#123456' } }).value;
   check('legacy flat colour migrates into both palettes',
-    migratedTheme.light.accent === '#123456' && migratedTheme.dark.accent === '#123456');
-  const themed = ds.sanitize({ light: { accent: '#111111' }, dark: { accent: '#222222', background: '#000000' } }).value;
-  check('per-theme colours persist', themed.light.accent === '#111111' && themed.dark.accent === '#222222');
-  check('bad per-theme colour rejected', !!ds.sanitize({ dark: { accent: 'red' } }).error);
+    migratedTheme.light.accent === '#123456' && migratedTheme.dark.accent === '#123456' && migratedTheme.contrast.accent === '#123456');
+  const themed = ds.sanitize({ light: { accent: '#111111' }, dark: { accent: '#222222', background: '#000000' }, contrast: { accent: '#333333', background: '#000000', text: '#ffffff' } }).value;
+  check('per-theme colours persist', themed.light.accent === '#111111' && themed.dark.accent === '#222222' && themed.contrast.accent === '#333333');
+  check('bad per-theme colour rejected', !!ds.sanitize({ dark: { accent: 'red' } }).error && !!ds.sanitize({ contrast: { accent: 'red' } }).error);
   const themeAttrs = Object.fromEntries(ds.buildEmbedAttributes(themed, 'w_' + 'a'.repeat(24), 'K'));
   check('embed attributes include the light palette', themeAttrs['data-color-light-accent'] === '#111111', JSON.stringify(themeAttrs));
   check('embed attributes include the dark palette', themeAttrs['data-color-dark-accent'] === '#222222');
+  check('embed attributes include the contrast palette', themeAttrs['data-color-contrast-accent'] === '#333333');
+  check('legacy flat colours stay synced with the light palette', themed.colors.accent === '#111111' && themed.colors.background === themed.light.background);
+  for (const tpl of t.CATALOG) {
+    const saved = ds.sanitize({ light: tpl.palettes.light, dark: tpl.palettes.dark, contrast: tpl.palettes.contrast }).value;
+    const attr = Object.fromEntries(ds.buildEmbedAttributes(saved, 'w_' + 'a'.repeat(24), 'K'));
+    const groupsOk = ['light', 'dark', 'contrast'].every((g) => t.PALETTE_KEYS.every((k) => attr['data-color-' + g + '-' + k] === tpl.palettes[g][k].toLowerCase()));
+    check('template ' + tpl.id + ' saves and emits all three palette groups', groupsOk && saved.colors.accent === tpl.palettes.light.accent.toLowerCase());
+  }
 
   console.log('\nunit: page styles');
   const pageStyles = require('./lib/page-styles');
@@ -196,7 +207,9 @@ async function main() {
     check('widget created', created.status === 201, JSON.stringify(created.body));
     const ap = await request(PORT, 'POST', '/dashboard/api/templates/support-desk/apply', { widgetId: created.body.widget.id }, { cookie, csrf });
     check('apply succeeds for owned widget', ap.status === 200 && ap.body.ok, JSON.stringify(ap.body));
-    check('apply returns customized snippet', ap.body.snippet && ap.body.snippet.includes('data-theme="dark"'));
+    check('apply returns customized snippet', ap.body.snippet && ap.body.snippet.includes('data-greeting='));
+    const catalogFirst = list.body.templates.find((x) => x.id === 'support-desk');
+    check('catalog exposes all three template palettes', catalogFirst && catalogFirst.palettes && catalogFirst.palettes.contrast && catalogFirst.palettes.contrast.background === '#000000');
     const after = await request(PORT, 'GET', '/dashboard/api/templates', null, { cookie });
     check('library reflects applied widget', after.body.claims['support-desk'].widgetId === created.body.widget.id);
 

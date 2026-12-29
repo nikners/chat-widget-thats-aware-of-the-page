@@ -2563,8 +2563,9 @@ function handleTemplatesList(req, res) {
     out[id] = { ...claim, template: template ? {
       id: template.id, name: template.name, category: template.category,
       summary: template.summary, theme: template.theme,
-      kind: template.kind || (template.colors ? 'colour' : 'layout'),
-      colors: template.colors || null, design: template.design || null,
+    kind: template.kind || ((template.palettes || template.colors) ? 'colour' : 'layout'),
+    colors: template.colors || (template.palettes ? template.palettes.light : null),
+    palettes: template.palettes || null, design: template.design || null,
       palette: template.palette || null,
     } : null };
   }

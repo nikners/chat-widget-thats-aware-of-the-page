@@ -1134,23 +1134,82 @@
     });
   });
   function resolveThemeColor(theme, name) {
-    // Light uses the light group; contrast uses its own group then the dark
-    // group; dark uses the dark group. Every theme falls back to the legacy
-    // flat data-color-* value so existing single-palette embeds keep working.
-    if (theme === 'light') {
+    // Each theme has its own palette group and never borrows another theme's
+    // colours. Every theme falls back to the legacy flat data-color-* value
+    // so existing single-palette embeds keep working.
+    if (theme === 'light' || theme === 'system') {
       return THEME_COLORS.light[name] || BASE_COLORS[name];
     }
     if (theme === 'contrast') {
-      return THEME_COLORS.contrast[name] || THEME_COLORS.dark[name] || BASE_COLORS[name];
+      return THEME_COLORS.contrast[name] || BASE_COLORS[name];
     }
     return THEME_COLORS.dark[name] || BASE_COLORS[name];
   }
+  function hexToRgb(hex) {
+    var n = parseInt(String(hex || '').replace('#', ''), 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+  function rgbToHex(rgb) {
+    return '#' + rgb.map(function (v) {
+      var h = Math.max(0, Math.min(255, Math.round(v))).toString(16);
+      return h.length === 1 ? '0' + h : h;
+    }).join('');
+  }
+  function mixHex(a, b, t) {
+    var ra = hexToRgb(a), rb = hexToRgb(b);
+    return rgbToHex([ra[0] + (rb[0] - ra[0]) * t, ra[1] + (rb[1] - ra[1]) * t, ra[2] + (rb[2] - ra[2]) * t]);
+  }
+  function relLum(hex) {
+    var rgb = hexToRgb(hex).map(function (v) {
+      v = v / 255;
+      return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+  }
+  function contrastRatio(a, b) {
+    var la = relLum(a), lb = relLum(b);
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+  }
+  function bestInk(fills) {
+    var white = '#ffffff', black = '#000000';
+    var worstW = 21, worstB = 21;
+    fills.forEach(function (fill) {
+      if (!HEX_COLOUR.test(fill || '')) return;
+      worstW = Math.min(worstW, contrastRatio(fill, white));
+      worstB = Math.min(worstB, contrastRatio(fill, black));
+    });
+    return worstW >= worstB ? white : black;
+  }
+  var LIGHT_DERIVED_VARS = ['--pw-surface', '--pw-border', '--pw-muted', '--pw-accent-ink', '--pw-focus', '--pw-focus-halo'];
   function applyThemeColors(theme) {
+    if (theme === 'system') {
+      theme = (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
+    }
     Object.keys(COLOR_VARS).forEach(function (name) {
       var value = resolveThemeColor(theme, name);
       if (value) host.style.setProperty(COLOR_VARS[name], value);
       else host.style.removeProperty(COLOR_VARS[name]);
     });
+    // Light colour templates supply the five identity colours; derive the
+    // supporting surface/muted/border/ink/focus tokens from them so shared
+    // shell controls stay readable instead of keeping unrelated defaults.
+    // Dark and contrast keep their existing built-in token values unchanged.
+    if (theme === 'light') {
+      var bg = resolveThemeColor('light', 'background');
+      var text = resolveThemeColor('light', 'text');
+      if (HEX_COLOUR.test(bg) && HEX_COLOUR.test(text)) {
+        var accent = resolveThemeColor('light', 'accent') || text;
+        var button = resolveThemeColor('light', 'button') || accent;
+        host.style.setProperty('--pw-surface', mixHex(bg, text, 0.06));
+        host.style.setProperty('--pw-border', mixHex(bg, text, 0.55));
+        host.style.setProperty('--pw-muted', mixHex(text, bg, 0.28));
+        host.style.setProperty('--pw-accent-ink', bestInk([button, accent]));
+        host.style.setProperty('--pw-focus', text);
+        host.style.setProperty('--pw-focus-halo', bg);
+      }
+    } else {
+      LIGHT_DERIVED_VARS.forEach(function (prop) { host.style.removeProperty(prop); });
+    }
   }
   (document.body || document.documentElement).appendChild(host);
 
