@@ -1200,9 +1200,9 @@
       if (HEX_COLOUR.test(bg) && HEX_COLOUR.test(text)) {
         var accent = resolveThemeColor('light', 'accent') || text;
         var button = resolveThemeColor('light', 'button') || accent;
-        host.style.setProperty('--pw-surface', mixHex(bg, text, 0.06));
-        host.style.setProperty('--pw-border', mixHex(bg, text, 0.55));
-        host.style.setProperty('--pw-muted', mixHex(text, bg, 0.28));
+        host.style.setProperty('--pw-surface', mixHex(bg, text, 0.02));
+        host.style.setProperty('--pw-border', mixHex(bg, text, 0.24));
+        host.style.setProperty('--pw-muted', mixHex(text, bg, 0.30));
         host.style.setProperty('--pw-accent-ink', bestInk([button, accent]));
         host.style.setProperty('--pw-focus', text);
         host.style.setProperty('--pw-focus-halo', bg);

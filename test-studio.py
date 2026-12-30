@@ -472,13 +472,14 @@ def main():
                     "(needle) => (document.getElementById('studio-frame').getAttribute('src')||'').indexOf(needle) !== -1",
                     arg=expected_src, timeout=5000)
                 page.wait_for_function("() => document.getElementById('preview-state').getAttribute('data-state') === 'ready'", timeout=10000)
-                fr = [f for f in page.frames if "/dashboard/studio/preview" in f.url][0]
+                page.wait_for_timeout(150)
+                fr = [f for f in page.frames if "/dashboard/studio/preview" in f.url][-1]
                 return fr.evaluate("() => { const h=document.getElementById('ai-chat-widget-root'); return h ? (h.style.getPropertyValue('--pw-accent') || '').trim() : ''; }")
-            light_accent = preview_accent_for("light", "accent=%23112233")
+            light_accent = preview_accent_for("light", "&accent=%23112233")
             check("light theme renders light palette", light_accent.lower() == "#112233", light_accent)
-            dark_accent = preview_accent_for("dark", "accent=%23223344")
+            dark_accent = preview_accent_for("dark", "&accent=%23223344")
             check("dark theme renders dark palette", dark_accent.lower() == "#223344", dark_accent)
-            contrast_accent = preview_accent_for("contrast", "accent=%23334455")
+            contrast_accent = preview_accent_for("contrast", "&accent=%23334455")
             check("contrast theme renders contrast palette", contrast_accent.lower() == "#334455", contrast_accent)
 
             page.click("a[href='/dashboard/studio?section=position']")
@@ -526,10 +527,16 @@ def main():
             # Light-mode rendering for every colour template (computed widget vars).
             page.goto("/dashboard/studio?section=appearance", wait_until="networkidle")
             page.wait_for_function("() => document.getElementById('preview-state').getAttribute('data-state') === 'ready'", timeout=10000)
-            page.check("input[name='studio-theme'][value='light']")
+            # Saved widget theme is deliberately dark; the templates section must
+            # still default its independent preview theme to Light.
+            page.check("input[name='studio-theme'][value='dark']")
+            page.wait_for_function("() => (document.getElementById('studio-frame').getAttribute('src')||'').indexOf('theme=dark') !== -1", timeout=5000)
             catalog = page.evaluate("async () => (await fetch('/dashboard/api/templates').then(r => r.json())).templates")
             page.click("a[href='/dashboard/studio?section=templates']")
             page.wait_for_selector("#pane-templates-body .studio-asset", timeout=8000)
+            check("preview theme control visible", page.is_visible("#preview-theme-light") and page.is_visible("#preview-theme-dark") and page.is_visible("#preview-theme-contrast") and page.is_visible("#preview-theme-system"))
+            page.wait_for_function("() => (document.getElementById('studio-frame').getAttribute('src')||'').indexOf('theme=light') !== -1", timeout=5000)
+            check("templates default preview theme to Light", page.get_attribute("#preview-theme-light", "aria-pressed") == "true" and "theme=light" in (page.get_attribute("#studio-frame", "src") or ""))
             for tpl in catalog:
                 card = page.locator(f".studio-asset[data-id='{tpl['id']}']")
                 card.scroll_into_view_if_needed()
@@ -543,7 +550,21 @@ def main():
                 fr = [f for f in page.frames if "/dashboard/studio/preview" in f.url][0]
                 actual = fr.evaluate("() => { const h=document.getElementById('ai-chat-widget-root'); if(!h) return null; const cs=getComputedStyle(h); return {background:cs.getPropertyValue('--pw-bg').trim().toLowerCase(), accent:cs.getPropertyValue('--pw-accent').trim().toLowerCase(), text:cs.getPropertyValue('--pw-text').trim().toLowerCase(), button:cs.getPropertyValue('--pw-user-bubble').trim().toLowerCase(), bubble:cs.getPropertyValue('--pw-bot-bubble').trim().toLowerCase()}; }")
                 expected = {k: tpl["palettes"]["light"][k].lower() for k in ("background", "accent", "text", "button", "bubble")}
+                expected_colors = lambda tpl_obj, order: [tpl_obj["palettes"]["light"][k].lower() for k in order]
                 check(f"light palette computed for {tpl['id']}", actual == expected, f"{actual} != {expected}")
+                swatches = page.evaluate("""(id) => {
+                  const rgb = (s) => { const m=(s||'').match(/\\d+/g); return m ? '#' + m.slice(0,3).map(n => Number(n).toString(16).padStart(2,'0')).join('') : ''; };
+                  const card = document.querySelector('.studio-asset[data-id="' + id + '"]');
+                  if (!card) return null;
+                  const sw = [...card.querySelectorAll('.asset-swatches i')].map(el => rgb(getComputedStyle(el).backgroundColor));
+                  const mini = card.querySelector('.asset-mini');
+                  const user = card.querySelector('.mini-user');
+                  return { swatches: sw, miniBg: mini ? rgb(getComputedStyle(mini).backgroundColor) : '', miniInk: user ? rgb(getComputedStyle(user).color) : '' };
+                }""", tpl["id"])
+                sw_order = ["background", "accent", "text", "button", "bubble"]
+                check(f"card swatches match live widget for {tpl['id']}",
+                      swatches is not None and swatches["swatches"] == expected_colors(tpl, sw_order) and swatches["miniBg"] == tpl["palettes"]["light"]["background"].lower(),
+                      str(swatches))
                 # Supporting light tokens and actual rendered controls must be readable.
                 light_checks = fr.evaluate("""() => {
                   function rgb(str) { const m = (str || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/); return m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])] : null; }
@@ -572,6 +593,37 @@ def main():
                 check(f"light controls readable for {tpl['id']}",
                       len(readable) == 7 and all(v >= 4.5 for v in readable) and all(light_checks["tokens"][k] for k in ("muted","surface","border","accentInk","focus","focusHalo")),
                       str(light_checks))
+                page.click("#preview-theme-dark")
+                page.wait_for_function("() => (document.getElementById('studio-frame').getAttribute('src')||'').indexOf('theme=dark') !== -1", timeout=5000)
+                page.wait_for_function("() => document.getElementById('preview-state').getAttribute('data-state') === 'ready'", timeout=10000)
+                fr_dark = [f for f in page.frames if "/dashboard/studio/preview" in f.url][0]
+                js_palette = "() => { const h=document.getElementById('ai-chat-widget-root'); if(!h) return null; const cs=getComputedStyle(h); return {background:cs.getPropertyValue('--pw-bg').trim().toLowerCase(), accent:cs.getPropertyValue('--pw-accent').trim().toLowerCase(), text:cs.getPropertyValue('--pw-text').trim().toLowerCase(), button:cs.getPropertyValue('--pw-user-bubble').trim().toLowerCase(), bubble:cs.getPropertyValue('--pw-bot-bubble').trim().toLowerCase()}; }"
+                dark_actual = fr_dark.evaluate(js_palette)
+                dark_expected = {k: tpl["palettes"]["dark"][k].lower() for k in ("background", "accent", "text", "button", "bubble")}
+                check(f"preview dark shows dark palette for {tpl['id']}", dark_actual == dark_expected, f"{dark_actual} != {dark_expected}")
+                check(f"preview dark does not change saved widget theme for {tpl['id']}",
+                      page.evaluate("() => (document.querySelector(\"input[name='studio-theme']:checked\")||{}).value") == "dark")
+                page.click("#preview-theme-contrast")
+                page.wait_for_function("() => (document.getElementById('studio-frame').getAttribute('src')||'').indexOf('theme=contrast') !== -1", timeout=5000)
+                page.wait_for_function("() => document.getElementById('preview-state').getAttribute('data-state') === 'ready'", timeout=10000)
+                fr_contrast = [f for f in page.frames if "/dashboard/studio/preview" in f.url][0]
+                contrast_actual = fr_contrast.evaluate(js_palette)
+                contrast_expected = {k: tpl["palettes"]["contrast"][k].lower() for k in ("background", "accent", "text", "button", "bubble")}
+                check(f"preview contrast shows contrast palette for {tpl['id']}", contrast_actual == contrast_expected, f"{contrast_actual} != {contrast_expected}")
+                page.click("#preview-theme-light")
+                page.wait_for_function("() => (document.getElementById('studio-frame').getAttribute('src')||'').indexOf('theme=light') !== -1", timeout=5000)
+                page.wait_for_function("() => document.getElementById('preview-state').getAttribute('data-state') === 'ready'", timeout=10000)
+            # A manual preview theme persists across section changes.
+            page.click("#preview-theme-dark")
+            page.wait_for_function("() => (document.getElementById('studio-frame').getAttribute('src')||'').indexOf('theme=dark') !== -1", timeout=5000)
+            page.click("a[href='/dashboard/studio?section=appearance']")
+            page.click("a[href='/dashboard/studio?section=templates']")
+            page.wait_for_function("() => (document.getElementById('studio-frame').getAttribute('src')||'').indexOf('theme=dark') !== -1", timeout=5000)
+            check("manual preview theme persists across sections",
+                  page.get_attribute("#preview-theme-dark", "aria-pressed") == "true" and "theme=dark" in (page.get_attribute("#studio-frame", "src") or ""))
+            page.click("#preview-theme-light")
+            page.wait_for_function("() => (document.getElementById('studio-frame').getAttribute('src')||'').indexOf('theme=light') !== -1", timeout=5000)
+
             # The real embed route must render the same light tokens and readable controls.
             wid_now = page.input_value("#studio-widget")
             csrf = page.evaluate("async () => (await fetch('/api/me').then(r => r.json())).csrf")
@@ -611,7 +663,7 @@ def main():
 
             # System theme + OS light resolves to the template light palette.
             page.emulate_media(color_scheme="light")
-            page.click("a[href='/dashboard/studio?section=appearance']")
+            page.goto("/dashboard/studio?section=appearance", wait_until="networkidle")
             page.check("input[name='studio-theme'][value='system']")
             page.wait_for_function("() => document.getElementById('preview-state').getAttribute('data-state') === 'ready'", timeout=10000)
             fr = [f for f in page.frames if "/dashboard/studio/preview" in f.url][0]

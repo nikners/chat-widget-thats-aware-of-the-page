@@ -55,6 +55,17 @@ async function main() {
   check('every colour template validates all three palettes', t.validateCatalog().length === 0, t.validateCatalog().join('; '));
   check('colour templates define full light/dark/contrast palettes', t.CATALOG.every((x) => x.palettes && ['light', 'dark', 'contrast'].every((g) => t.PALETTE_KEYS.every((k) => /^#[0-9a-fA-F]{6}$/.test(x.palettes[g][k])))));
   check('colour templates no longer carry a misleading theme label', t.CATALOG.every((x) => !x.theme && !x.colors));
+  const relLum = (hex) => {
+    const n = parseInt(hex.slice(1), 16);
+    const ch = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((v) => {
+      v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+  };
+  check('every template light background is clearly lighter than its dark background',
+    t.CATALOG.every((x) => relLum(x.palettes.light.background) > 0.7 && relLum(x.palettes.dark.background) < 0.05 &&
+      relLum(x.palettes.light.background) - relLum(x.palettes.dark.background) > 0.65),
+    t.CATALOG.map((x) => x.id + ':' + relLum(x.palettes.light.background).toFixed(2) + '/' + relLum(x.palettes.dark.background).toFixed(2)).join(' '));
   check('unknown template rejected', t.find('nope') === null);
 
   const r1 = await t.claim('user-1', 'support-desk', file, '2026-01-01T00:00:00Z');
